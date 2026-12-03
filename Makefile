@@ -10,7 +10,11 @@ ROOT       ?= $(abspath $(REPO)/../artifacts/volleyball)
 INPUTS     ?= $(ROOT)/inputs
 OUTPUTS    ?= $(ROOT)/outputs
 LOGS       := $(OUTPUTS)/logs
-PY         ?= /usr/bin/python3
+PY         ?= $(shell command -v python3)
+# flock (Linux) stops two detector/plays runs overlapping; macOS has none, so run without it
+FLOCK      := $(shell command -v flock)
+LOCK_WAIT  := $(if $(FLOCK),$(FLOCK) -w 7200 /tmp/volley_detect.lock,)
+LOCK_SKIP  := $(if $(FLOCK),$(FLOCK) -n /tmp/volley_detect.lock,)
 IG         := $(PY) $(REPO)/ig_reels.py
 YT         := $(PY) $(REPO)/yt_posts.py
 MIN_RALLY  ?= 10
@@ -68,10 +72,10 @@ logs: ## follow all logs live (Ctrl-C to stop)
 ##@ Rally detector  (inputs -> outputs/inprogress)
 detect: ## cut rallies from new videos (MIN_RALLY=10)
 	@mkdir -p $(LOGS)
-	/usr/bin/flock -n /tmp/volley_detect.lock /bin/bash $(REPO)/run_volley_highlights.sh --min-rally $(MIN_RALLY)
+	$(LOCK_SKIP) /bin/bash $(REPO)/run_volley_highlights.sh --min-rally $(MIN_RALLY)
 
 detect-force: ## re-process every video, even ones already done
-	FORCE=1 /usr/bin/flock -n /tmp/volley_detect.lock /bin/bash $(REPO)/run_volley_highlights.sh --min-rally $(MIN_RALLY)
+	FORCE=1 $(LOCK_SKIP) /bin/bash $(REPO)/run_volley_highlights.sh --min-rally $(MIN_RALLY)
 
 detect-list: ## only list rallies of VIDEO=... (no cutting)
 	@[ -n "$(VIDEO)" ] || { echo "usage: make detect-list VIDEO=/path/IMG_1234.MOV"; exit 1; }
@@ -79,7 +83,7 @@ detect-list: ## only list rallies of VIDEO=... (no cutting)
 
 ##@ Best plays  (inputs -> outputs/plays/inprogress, smash / dive / dig clips)
 plays: ## find best plays in new input videos and cut short clips
-	/usr/bin/flock -w 7200 /tmp/volley_detect.lock $(PY) $(REPO)/best_plays.py
+	$(LOCK_WAIT) $(PY) $(REPO)/best_plays.py
 
 plays-list: ## only list the best plays it would cut (VIDEO=name optional)
 	$(PY) $(REPO)/best_plays.py $(VIDEO) --list
@@ -150,7 +154,7 @@ cron-show: ## show current crontab
 cron-install: ## install crontab.server (replaces old volleyball lines, keeps other jobs)
 	@mkdir -p $(LOGS)
 	@( crontab -l 2>/dev/null | sed '/# >>> volleyball >>>/,/# <<< volleyball <<</d' | grep -vE 'ig_reels\.py|yt_posts\.py|run_volley_highlights\.sh'; \
-	   echo "# >>> volleyball >>>"; sed -e 's|@REPO@|$(REPO)|g' -e 's|@LOGS@|$(LOGS)|g' -e 's|@PY@|$(PY)|g' -e 's|@MIN_RALLY@|$(MIN_RALLY)|g' $(REPO)/crontab.server; \
+	   echo "# >>> volleyball >>>"; sed -e 's|@REPO@|$(REPO)|g' -e 's|@LOGS@|$(LOGS)|g' -e 's|@PY@|$(PY)|g' -e 's|@MIN_RALLY@|$(MIN_RALLY)|g' $(REPO)/crontab.server $(if $(FLOCK),,| sed -E 's#/usr/bin/flock -[nw] ([0-9]+ )?/tmp/volley_detect\.lock ##'); \
 	   echo "# <<< volleyball <<<" ) | crontab -
 	@echo "Installed. Server time now: $$(date)"; crontab -l | sed -n '/# >>> volleyball/,/# <<< volleyball/p'
 
