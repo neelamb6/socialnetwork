@@ -22,6 +22,21 @@ volleyball/
 | `yt_posts.py` | YouTube poster: full videos from `inputs/`, Shorts from rally clips, daily schedule |
 | `ig_titles.tar.gz` | Title graphics, unpacked automatically on first run |
 
+## Quick start with make
+```
+make            # list every command
+make setup      # Ubuntu: ffmpeg, cloudflared, numpy, pillow, folders
+make check      # what is installed / missing
+make detect     # inputs -> rally clips   (make detect MIN_RALLY=20)
+make status     # Instagram + YouTube queues
+make ig-reel    # post next Reel          make ig-stories / ig-carousel / ig-animated
+make yt-short   # next Short              make yt-video
+make cron-install   # install the schedule in crontab.server
+make logs       # watch all logs
+```
+Edit the times in `crontab.server`, then run `make cron-install` again. It replaces
+the old volleyball cron lines (including hand-written ones) and keeps your other jobs.
+
 ## Install
 ```
 brew install ffmpeg                    # Ubuntu: sudo apt install ffmpeg

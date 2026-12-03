@@ -1,0 +1,10 @@
+# Edit times here, then run: make cron-install   (times are server local time)
+PATH=/usr/local/bin:/usr/bin:/bin:/home/samba/.local/bin
+# Instagram: highlight Stories, then the Reel one hour later
+0 2,8,11,14,20 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_status.log 2>&1
+0 3,9,12,15,21 * * * @PY@ @REPO@/ig_reels.py post-next >> @LOGS@/ig_reels.log 2>&1
+# Rally detector (never two at once)
+0 4,14 * * * /usr/bin/flock -n /tmp/volley_detect.lock /bin/bash @REPO@/run_volley_highlights.sh --min-rally @MIN_RALLY@ >> @LOGS@/detector.log 2>&1
+# YouTube (run `make yt-auth` first)
+5 10,16,19 * * * @PY@ @REPO@/yt_posts.py post-short >> @LOGS@/youtube.log 2>&1
+35 20 * * * @PY@ @REPO@/yt_posts.py post-video >> @LOGS@/youtube.log 2>&1
