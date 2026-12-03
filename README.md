@@ -60,6 +60,41 @@ python3 yt_posts.py install-schedule
 ```
 Nothing is moved by the YouTube script; uploads are tracked in `outputs/.yt_work/history.json`.
 
+## Running on the Ubuntu server
+Layout used on the server (paths are found automatically from where the scripts live):
+```
+/home/samba/Documents/tools/socialnetwork/            <- this repo
+/home/samba/Documents/tools/artifacts/volleyball/inputs
+/home/samba/Documents/tools/artifacts/volleyball/outputs
+```
+The scripts look for `../artifacts/volleyball` next to the repo folder. To use other
+folders, set `INPUT_DIR` / `OUTPUTS_ROOT` for the shell script, or `OUTPUTS_DIR` in
+`ig_config.env` / `yt_config.env`.
+
+Setup:
+```
+sudo apt install -y ffmpeg python3-pip git
+python3 -m pip install --user numpy pillow
+# cloudflared (Instagram needs a temporary public link to fetch each video)
+curl -L -o /tmp/cloudflared.deb https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb
+sudo dpkg -i /tmp/cloudflared.deb
+
+cd /home/samba/Documents/tools/socialnetwork
+./run_volley_highlights.sh               # inputs -> outputs/inprogress rally clips
+python3 ig_reels.py install-schedule     # adds cron lines (crontab -l to check)
+python3 yt_posts.py install-schedule
+```
+`install-schedule` uses cron on Linux and launchd on macOS; times are server local time
+(`timedatectl` shows it). `remove-schedule` takes the lines out again.
+
+YouTube sign-in on a server with no browser: from your laptop run
+`ssh -L 8765:127.0.0.1:8765 samba@<server>`, then on the server run
+`YT_AUTH_PORT=8765 python3 yt_posts.py auth` and open the printed link on your laptop.
+Or sign in on the Mac and copy `yt_token.json` + `client_secret.json` to the server.
+
+To also run the rally detector daily, add a cron line, e.g.
+`0 2 * * * /home/samba/Documents/tools/socialnetwork/run_volley_highlights.sh >> /home/samba/Documents/tools/artifacts/volleyball/outputs/logs/detector.log 2>&1`
+
 ## Secrets
 `ig_config.env`, `yt_config.env`, `client_secret.json` and `yt_token.json` are git-ignored.
 Never commit them.

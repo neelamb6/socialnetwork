@@ -141,13 +141,15 @@ def cmd_auth(cfg):
         def log_message(self, *a):
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    srv = http.server.HTTPServer(("127.0.0.1", int(os.environ.get("YT_AUTH_PORT", "0"))), H)
     redirect = f"http://127.0.0.1:{srv.server_port}"
     url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
         "client_id": c["client_id"], "redirect_uri": redirect, "response_type": "code",
         "scope": SCOPES, "access_type": "offline", "prompt": "consent"})
     print("Opening your browser to sign in to the Google account that owns the YouTube channel.")
     print("If it doesn't open, paste this link into a browser:\n" + url)
+    print("On a server without a browser: from your laptop run  ssh -L 8765:127.0.0.1:8765 <server>,\n"
+          "then on the server run  YT_AUTH_PORT=8765 python3 yt_posts.py auth  and open the link on your laptop.")
     try:
         webbrowser.open(url)
     except Exception:
@@ -471,11 +473,12 @@ def cmd_install(cfg):
         subprocess.run(["launchctl", "load", PLIST], check=True)
         print(f"Scheduled: Shorts at {shorts}, videos at {videos} (Mac must be awake).")
     else:
-        print("Add these lines with:  crontab -e\n")
-        for hh in shorts:
-            print(f"5 {hh} * * * {py} {me} post-short >> {cfg['OUTPUTS_DIR']}/logs/youtube_cron.log 2>&1")
-        for hh in videos:
-            print(f"5 {hh} * * * {py} {me} post-video >> {cfg['OUTPUTS_DIR']}/logs/youtube_cron.log 2>&1")
+        lf = os.path.join(cfg['OUTPUTS_DIR'], 'logs', 'youtube_schedule.log')
+        os.makedirs(os.path.dirname(lf), exist_ok=True)
+        lines = [f"5 {hh} * * * {py} {me} post-short >> {lf} 2>&1" for hh in shorts]
+        lines += [f"35 {hh} * * * {py} {me} post-video >> {lf} 2>&1" for hh in videos]
+        ig._cron_set("# volley-ytposts", lines)
+        print(f"Scheduled with cron: Shorts at {shorts}, videos at {videos} (server time). Check: crontab -l")
 
 
 def cmd_scheduled(cfg, d):
@@ -493,7 +496,8 @@ def cmd_remove():
             os.remove(PLIST)
         print("Schedule removed.")
     else:
-        print("Remove the yt_posts.py lines with:  crontab -e")
+        ig._cron_set("# volley-ytposts", [])
+        print("Schedule removed from crontab.")
 
 
 def main():

@@ -37,7 +37,7 @@ import ssl
 
 def _ssl_ctx():
     # python.org Python on macOS ships without CA certs; use the system bundle.
-    for ca in ("/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem",
+    for ca in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt", "/opt/homebrew/etc/ca-certificates/cert.pem",
                "/usr/local/etc/openssl@3/cert.pem"):
         if os.path.exists(ca):
             return ssl.create_default_context(cafile=ca)
@@ -59,7 +59,7 @@ DEFAULTS = {
     "GEMINI_API_KEY": "",
     "GRAPH_HOST": "https://graph.facebook.com",
     "GRAPH_VERSION": "v25.0",
-    "OUTPUTS_DIR": "/Users/samba/Documents/artifacts/volleyball/outputs",
+    "OUTPUTS_DIR": os.path.join(os.path.dirname(HERE), "artifacts", "volleyball", "outputs"),
     "POSTS_PER_DAY": "5",
     "POST_TIMES": "09:00,12:00,15:00,18:00,21:00",
     "CLIP_PATTERN": "_rally_",          # only files containing this are posted
@@ -829,7 +829,7 @@ class _Tunnel:
         import http.server, threading, functools, socket
         exe = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
         if not os.path.exists(exe):
-            raise RuntimeError("cloudflared not installed. Run: brew install cloudflared")
+            raise RuntimeError("cloudflared not installed. Mac: brew install cloudflared | Ubuntu: see README")
         sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
@@ -1026,8 +1026,29 @@ def cmd_status(cfg, d):
 PLIST = os.path.expanduser("~/Library/LaunchAgents/com.volley.igreels.plist")
 
 
+CRON_TAG = "# volley-igreels"
+
+
+def _cron_set(tag, lines):
+    """Replace this script's lines in the user's crontab (Linux)."""
+    cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+    keep = [l for l in cur.splitlines() if tag not in l]
+    new = "\n".join(keep + [f"{l}  {tag}" for l in lines]).strip() + "\n"
+    subprocess.run(["crontab", "-"], input=new, text=True, check=True)
+
+
 def cmd_install(cfg, d):
     times = [t.strip() for t in cfg["POST_TIMES"].split(",") if t.strip()]
+    log_file = os.path.join(cfg['OUTPUTS_DIR'], 'logs', 'instagram_schedule.log')
+    os.makedirs(os.path.dirname(log_file), exist_ok=True)
+    if sys.platform != "darwin":
+        path_env = "/usr/local/bin:/usr/bin:/bin:" + os.path.expanduser("~/.local/bin")
+        lines = [f"{int(t.split(':')[1])} {int(t.split(':')[0])} * * * PATH={path_env} "
+                 f"{sys.executable} {os.path.abspath(__file__)} post-next >> {log_file} 2>&1" for t in times]
+        _cron_set(CRON_TAG, lines)
+        print(f"Scheduled with cron: posts at {', '.join(times)} every day (server time). "
+              f"Check with: crontab -l")
+        return
     intervals = "".join(
         f"<dict><key>Hour</key><integer>{int(t.split(':')[0])}</integer>"
         f"<key>Minute</key><integer>{int(t.split(':')[1])}</integer></dict>" for t in times)
@@ -1041,8 +1062,8 @@ def cmd_install(cfg, d):
 </array>
 <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path_env}</string></dict>
 <key>StartCalendarInterval</key><array>{intervals}</array>
-<key>StandardOutPath</key><string>{os.path.join(cfg['OUTPUTS_DIR'], 'logs', 'instagram_launchd.log')}</string>
-<key>StandardErrorPath</key><string>{os.path.join(cfg['OUTPUTS_DIR'], 'logs', 'instagram_launchd.log')}</string>
+<key>StandardOutPath</key><string>{log_file}</string>
+<key>StandardErrorPath</key><string>{log_file}</string>
 </dict></plist>
 """
     os.makedirs(os.path.dirname(PLIST), exist_ok=True)
@@ -1053,6 +1074,10 @@ def cmd_install(cfg, d):
 
 
 def cmd_remove():
+    if sys.platform != "darwin":
+        _cron_set(CRON_TAG, [])
+        print("Schedule removed from crontab.")
+        return
     subprocess.run(["launchctl", "unload", PLIST], stderr=subprocess.DEVNULL)
     if os.path.exists(PLIST):
         os.remove(PLIST)

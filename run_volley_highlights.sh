@@ -14,10 +14,15 @@
 
 set -uo pipefail
 
-SCRIPT_DIR="/Users/samba/Documents/scripts"
-PY_SCRIPT="$SCRIPT_DIR/volley_highlights.py"
-INPUT_DIR="/Users/samba/Documents/artifacts/volleyball/inputs"
-OUTPUTS_ROOT="/Users/samba/Documents/artifacts/volleyball/outputs"
+# Paths: the folder this script is in, and ../artifacts/volleyball next to it.
+#   Server: /home/samba/Documents/tools/socialnetwork -> /home/samba/Documents/tools/artifacts/volleyball
+#   Mac:    /Users/samba/Documents/scripts           -> /Users/samba/Documents/artifacts/volleyball
+# Override any of them with environment variables, e.g. INPUT_DIR=/data/in ./run_volley_highlights.sh
+SCRIPT_DIR="${SCRIPT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+PY_SCRIPT="${PY_SCRIPT:-$SCRIPT_DIR/volley_highlights.py}"
+VOLLEY_ROOT="${VOLLEY_ROOT:-$(cd "$SCRIPT_DIR/.." && pwd)/artifacts/volleyball}"
+INPUT_DIR="${INPUT_DIR:-$VOLLEY_ROOT/inputs}"
+OUTPUTS_ROOT="${OUTPUTS_ROOT:-$VOLLEY_ROOT/outputs}"
 OUTPUT_DIR="$OUTPUTS_ROOT/inprogress"
 LOG_DIR="$OUTPUTS_ROOT/logs"
 PROCESSED="$OUTPUTS_ROOT/.processed.txt"
@@ -31,7 +36,7 @@ PYTHON="${PYTHON:-python3}"
 [ -f "$PY_SCRIPT" ] || { echo "Missing $PY_SCRIPT"; exit 1; }
 [ -d "$INPUT_DIR" ] || { echo "Missing input folder $INPUT_DIR"; exit 1; }
 command -v ffmpeg >/dev/null || "$PYTHON" -c "import imageio_ffmpeg" 2>/dev/null \
-  || { echo "ffmpeg not found. Run: brew install ffmpeg"; exit 1; }
+  || { echo "ffmpeg not found. Run: sudo apt install ffmpeg  (Mac: brew install ffmpeg)"; exit 1; }
 "$PYTHON" -c "import numpy" 2>/dev/null \
   || { echo "numpy not found. Run: $PYTHON -m pip install --user numpy"; exit 1; }
 mkdir -p "$OUTPUT_DIR" "$LOG_DIR"
