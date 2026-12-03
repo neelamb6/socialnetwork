@@ -1114,6 +1114,7 @@ CAROUSEL_CAPTIONS = [
     "Every rally, one big moment. Reels for each are on the way.",
 ]
 FUNNY = {
+    "block": ["STUFFED!", "THE WALL", "NOT IN MY HOUSE", "DENIED AT THE NET", "ROOF!"],
     "dive": ["Sand in places sand should never be", "Floor's lava? Not today.", "Gravity: 1. Ego: 0. Ball: saved.",
              "Superman called. He wants his move back.", "That's not a dive, that's a lifestyle",
              "Ball was going down. So was he.", "Face first, questions later", "Free exfoliation with every dig"],

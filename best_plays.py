@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-best_plays.py - find the best single plays (smash, dive, big dig/receive) in the full
+best_plays.py - find the best single plays (smash, block, dive, saved dig) in the full
 game videos in inputs/ and cut each one into a short clip for Instagram Stories.
 
   inputs/IMG_1234.MOV  ->  outputs/plays/inprogress/IMG_1234_play_03_smash.mp4  (+ .jpg preview)
@@ -11,10 +11,14 @@ Delete any clip (and its .jpg) in plays/inprogress you don't like before it post
 How it finds plays (all local, free):
   1. Fast motion scan of the whole video (small grayscale frames) -> busiest moments.
   2. Body-pose model (YOLO11-pose, same one the carousel uses) on those moments only:
-       smash/spike/block : arms high above the head AND the player is off the ground
-       dive              : body laid out flat near the sand
-       dig / receive     : very low stance, arms together in front (forearm pass)
-  3. Best plays first, at least PLAY_GAP seconds apart; weak or tiny far-away players skipped.
+       smash  : hitting arm high above the head, off the ground, at the net
+       block  : both hands up above the head, off the ground, at the net
+       dive   : body laid out with the hips down on the sand
+       dig    : very low stance, arms together in front (forearm pass)
+     "At the net" = 2+ players behind the hitter, so SERVES (back line, nobody behind) and
+     people standing next to the camera are never picked. Standing sets/free balls are ignored.
+  3. Dives and digs only count when a teammate plays the ball next (ball saved, rally goes on).
+  4. Best plays first, at least PLAY_GAP seconds apart; weak or tiny far-away players skipped.
 
 Usage
   python3 best_plays.py                 # all new videos in inputs/
@@ -22,6 +26,7 @@ Usage
   python3 best_plays.py --list          # only print what it would cut
   python3 best_plays.py --force         # redo videos already scanned
 Settings (env or ig_config.env): PLAYS_PER_VIDEO=8  PLAY_MIN_SCORE=1.6  PLAY_PRE=3.0  PLAY_POST=2.5
+  PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
 """
 import json, os, subprocess, sys, time
 
@@ -30,7 +35,8 @@ sys.path.insert(0, HERE)
 import ig_reels as ig
 
 SET = {"PLAYS_PER_VIDEO": "8", "PLAY_MIN_SCORE": "1.6", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
-       "PLAY_GAP": "6", "PLAY_CANDIDATES": "60", "INPUTS_DIR": ""}
+       "PLAY_GAP": "6", "PLAY_CANDIDATES": "60", "PLAY_NEED_SAVE": "1", "INPUTS_DIR": ""}
+RULES = 2          # bump when the play rules change: old videos are re-scored from the pose cache
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".mkv", ".avi")
 
 
@@ -135,39 +141,94 @@ def _same(p, q):
     return abs(p["cx"] - q["cx"]) < 0.5 * max(p["h"], q["h"]) and 0.75 < q["h"] / p["h"] < 1.33
 
 
+def _match(p, ppl):
+    """Closest detection of the same player in another frame (or None)."""
+    best = None
+    for q in ppl:
+        if _same(p, q):
+            d = abs(p["cx"] - q["cx"]) + abs(p["feet"] - q["feet"])
+            if best is None or d < best[0]:
+                best = (d, q)
+    return best[1] if best else None
+
+
 def score_window(frames, W, H):
-    """frames: [(t, [people])]. Returns best play in this window or None."""
+    """frames: [(t, [people])]. Returns the best play in this window or None.
+
+    Only four kinds count:
+      smash : hitting arm high above the head, off the ground, AT THE NET
+      block : both hands up together above the head, off the ground, AT THE NET
+      dive  : body laid out with the hips down on the sand (feet visible)
+      dig   : very low stance, forearms together (must be followed by a team touch - checked later)
+    "At the net" = at least 2 players behind the hitter (closer to the camera). A server stands
+    at the back line with nobody behind, so serves - and players standing next to the camera -
+    never count. Standing overhead touches (sets, free balls, catching the ball) are ignored.
+    """
     best = None
     for i, (t, ppl) in enumerate(frames):
         for p in ppl:
-            size = min(1.0, p["h"] / (0.30 * H)) ** 0.7     # near-side players count most
             if p["h"] < 0.15 * H:                           # far-away dot of a player
                 continue
+            if p["feet"] > 0.96 * H or p["box"][0] < 2 or p["box"][2] > W - 2:
+                continue                                    # cut off by the frame edge: can't judge
+            size = min(1.0, p["h"] / (0.30 * H)) ** 0.7     # near-side players count most
             kind, s = None, 0.0
-            # airborne: feet higher now than 0.3-0.8 s before/after
-            lift = 0.0
-            for j in range(max(0, i - 5), min(len(frames), i + 6)):
-                if j == i:
-                    continue
-                for q in frames[j][1]:
-                    if _same(p, q):
-                        lift = max(lift, (q["feet"] - p["feet"]) / p["h"])
             bw = p["box"][2] - p["box"][0]
-            if (p["ang"] > 55 and p["hip_feet"] < 0.7) or (bw > 1.0 * p["h"] and p["ang"] > 35):
-                kind, s = "dive", 3.0
+            legs = p["hip_feet"] < 1.99                     # ankles were found
+            if legs and p["hip_feet"] < 0.7 and (p["ang"] > 55 or (bw > 1.0 * p["h"] and p["ang"] > 35)):
+                kind, s = "dive", 3.0                       # hips at ankle height = down on the sand
                 size = min(1.0, bw / (0.30 * H)) ** 0.7     # laid-out body: judge size by its length
             elif p["arm"] >= 1.0:
-                s = min(p["arm"], 2.2) * (1.0 + 4.0 * min(lift, 0.35))
-                kind = "smash" if lift > 0.10 else "hit"
-                if kind == "hit":
-                    s *= 0.6                                # standing set / overhead pass
-            elif p["hip_knee"] < 0.55 and p["hip_feet"] < 1.15 and p["wr_gap"] < 0.6 and p["wr_y"] > 0.6:
+                # airborne: feet higher now than 0.3-0.8 s before/after
+                lift = 0.0
+                for j in range(max(0, i - 5), min(len(frames), i + 6)):
+                    if j != i:
+                        q = _match(p, frames[j][1])
+                        if q:
+                            lift = max(lift, (q["feet"] - p["feet"]) / p["h"])
+                behind = sum(1 for q in ppl if q is not p and q["h"] >= 0.10 * H
+                             and q["feet"] > p["feet"] + 0.03 * H)
+                at_net = behind >= 2 and p["h"] <= 0.5 * H
+                if lift > 0.10 and at_net:
+                    both_up = p["wr_gap"] < 1.0 and p["wr_y"] < -0.7
+                    kind = "block" if both_up else "smash"
+                    s = min(p["arm"], 2.2) * (1.0 + 4.0 * min(lift, 0.35))
+            elif legs and p["hip_knee"] < 0.55 and p["hip_feet"] < 1.15 and p["wr_gap"] < 0.6 and p["wr_y"] > 0.6:
                 low = max(0.0, 1.15 - p["hip_feet"])
                 kind, s = "dig", 2.0 + 2.0 * low            # deep low forearm pass = great receive
             if kind and s * size > (best["score"] if best else 0):
                 best = {"t": round(t, 2), "kind": kind, "score": round(float(s * size), 3),
                         "box": [float(v) for v in (p["box"][0] / W, p["box"][1] / H, p["box"][2] / W, p["box"][3] / H)]}
     return best
+
+
+def team_touch_after(cfg, video, play, W=1280, H=720, fps=6):
+    """After a dig/dive: did someone else play the ball next (set, pass or hit) within ~2 s?
+    That means the ball was saved and the rally went on."""
+    import numpy as np
+    m = ig.pose_model()
+    st = play["t"] + 0.3
+    p = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-ss", f"{st:.2f}", "-t", "2.2", "-i", video, "-an",
+                          "-vf", f"fps={fps},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    bx = play["box"]
+    me_x, me_h = (bx[0] + bx[2]) / 2 * W, (bx[3] - bx[1]) * H
+    found = False
+    while not found:
+        b = p.stdout.read(W * H * 3)
+        if len(b) < W * H * 3:
+            break
+        r = m(np.frombuffer(b, np.uint8).reshape(H, W, 3), verbose=False, imgsz=1280)[0]
+        for q in _people(r, H):
+            if q["h"] < 0.12 * H or abs(q["cx"] - me_x) < 0.6 * max(me_h, q["h"]):
+                continue                                    # too far away, or the same player
+            overhead = q["arm"] >= 0.8                      # set / attack
+            forearm = q["wr_gap"] < 0.6 and q["wr_y"] > 0.4 and q["hip_knee"] < 0.75
+            if overhead or forearm:
+                found = True
+                break
+    p.stdout.close(); p.wait()                              # closing the pipe stops ffmpeg
+    return found
 
 
 def pose_plays(cfg, video, cands, w, h):
@@ -243,8 +304,8 @@ def main():
     for v in vids:
         name = os.path.splitext(os.path.basename(v))[0]
         key = f"{os.path.basename(v)}:{os.path.getsize(v)}"
-        if key in done and not force and not only_list:
-            say(f"-- {name}: already scanned ({done[key]} plays). --force to redo"); continue
+        if isinstance(done.get(key), dict) and done[key].get("v") == RULES and not force and not only_list:
+            say(f"-- {name}: already scanned ({done[key]['plays']} plays). --force to redo"); continue
         dur, w, h = ig.probe(cfg, v)
         say(f"== {name}  ({dur / 60:.1f} min)  motion scan...")
         cache_p = os.path.join(base, ".pose_cache.json")
@@ -259,17 +320,32 @@ def main():
             json.dump(cache, open(cache_p, "w"))
         plays = [b for b in (score_window(f, 1280, 720) for f in windows) if b]
         plays.sort(key=lambda p: -p["score"])
+        save_p = os.path.join(base, ".save_cache.json")
+        saves = json.load(open(save_p)) if os.path.exists(save_p) else {}
         keep = []
         for p in plays:
             if p["score"] < float(s["PLAY_MIN_SCORE"]):
                 continue
-            if all(abs(p["t"] - q["t"]) >= float(s["PLAY_GAP"]) for q in keep):
-                keep.append(p)
+            if not all(abs(p["t"] - q["t"]) >= float(s["PLAY_GAP"]) for q in keep):
+                continue
+            if p["kind"] in ("dig", "dive") and s["PLAY_NEED_SAVE"] != "0":
+                ck = f"{key}@{p['t']}"
+                if ck not in saves:
+                    saves[ck] = team_touch_after(cfg, v, p)
+                    json.dump(saves, open(save_p, "w"))
+                if not saves[ck]:
+                    say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
+                    continue
+            keep.append(p)
             if len(keep) >= int(s["PLAYS_PER_VIDEO"]):
                 break
         keep.sort(key=lambda p: p["t"])
         if not keep:
             say("   no strong plays found")
+        if not only_list:                                  # re-scan: replace this video's old, unposted clips
+            for f in os.listdir(outdir):
+                if f.startswith(name + "_play_") and f.endswith((".mp4", ".jpg", ".json")):
+                    os.remove(os.path.join(outdir, f))
         for i, p in enumerate(keep, 1):
             out = os.path.join(outdir, f"{name}_play_{i:02d}_{p['kind']}.mp4")
             mm, ss = divmod(p["t"], 60)
@@ -278,7 +354,7 @@ def main():
             if not only_list:
                 cut(cfg, s, v, p, out)
         if not only_list:
-            done[key] = len(keep)
+            done[key] = {"plays": len(keep), "v": RULES}
             json.dump(done, open(done_p, "w"), indent=2)
     if not only_list:
         say(f"Clips in {outdir}  (delete any you don't like, then: python3 ig_reels.py post-play)")

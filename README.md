@@ -20,7 +20,7 @@ volleyball/
 | `run_volley_highlights.sh` | Runs the detector on every video in `inputs/` and writes clips to `outputs/inprogress/` |
 | `ig_reels.py` | Instagram poster: Reels, highlight Stories, photo carousels, animated Reels, daily schedule |
 | `yt_posts.py` | YouTube poster: full videos from `inputs/`, Shorts from rally clips, daily schedule |
-| `best_plays.py` | Finds the best single plays (smash, dive, big dig) in full input videos and cuts 5-6 s clips into `outputs/plays/inprogress/` |
+| `best_plays.py` | Finds the best single plays (smash, block, dive, saved dig) in full input videos and cuts 5-6 s clips into `outputs/plays/inprogress/` |
 | `ig_titles.tar.gz` | Title graphics, unpacked automatically on first run |
 
 ## Quick start with make
@@ -69,12 +69,20 @@ make ig-play-preview  # build the next Story without posting
 make ig-play          # post the next play as a Story, then move it to plays/posted
 ```
 How plays are found: a fast motion scan of the whole video picks the busiest moments, then the
-pose model checks each one: arms above the head while off the ground = smash/block, body laid
-out on the sand = dive, very low stance with arms together = dig/receive. Near-side players and
-bigger moves score higher. Delete any clip (and its .jpg/.json) you don't like before it posts.
+pose model checks each one. Only four kinds are kept:
+- smash: hitting arm above the head, off the ground, at the net
+- block: both hands up above the head, off the ground, at the net
+- dive: body laid out with the hips down on the sand
+- dig: very low stance with arms together
+
+"At the net" means 2+ players behind the hitter, so serves (back line, nobody behind) and people
+next to the camera are never picked; standing sets/free balls are ignored. Dives and digs only
+count if a teammate plays the ball next (ball saved). Delete any clip (and its .jpg/.json) you
+don't like before it posts.
 Each Story is a square, native-resolution crop on the player with a label (SMASH!, FULL LAYOUT,
 BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
-Settings in `ig_config.env`: `PLAYS_PER_VIDEO=8`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`.
+Settings in `ig_config.env`: `PLAYS_PER_VIDEO=8`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
+`PLAY_NEED_SAVE=1` (0 = keep dives/digs even when the ball wasn't saved).
 About 10-15 min per hour of video on a laptop CPU.
 
 ## YouTube (`yt_posts.py`)

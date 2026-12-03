@@ -81,7 +81,7 @@ detect-list: ## only list rallies of VIDEO=... (no cutting)
 	@[ -n "$(VIDEO)" ] || { echo "usage: make detect-list VIDEO=/path/IMG_1234.MOV"; exit 1; }
 	$(PY) $(REPO)/volley_highlights.py "$(VIDEO)" --min-rally $(MIN_RALLY) --no-cut
 
-##@ Best plays  (inputs -> outputs/plays/inprogress, smash / dive / dig clips)
+##@ Best plays  (inputs -> outputs/plays/inprogress, smash / block / dive / saved-dig clips)
 plays: ## find best plays in new input videos and cut short clips
 	$(LOCK_WAIT) $(PY) $(REPO)/best_plays.py
 
