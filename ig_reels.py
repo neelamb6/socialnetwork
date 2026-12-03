@@ -19,6 +19,8 @@ Commands
   python3 ig_reels.py preview  [N]   build intro/cover/caption for next N clips, no posting
   python3 ig_reels.py post-status    post one short Story per highlight of the next clip (clip stays in inprogress)
   python3 ig_reels.py post-animated     post the next AI-animated video from outputs/animated/inprogress
+  python3 ig_reels.py post-play [N]   post the next best play(s) from outputs/plays/inprogress as Stories
+  python3 ig_reels.py preview-play     build the next best-play Story without posting
   python3 ig_reels.py preview-carousel  make the photo post from the next 10 queued clips (no posting)
   python3 ig_reels.py post-carousel     post it (clips stay in inprogress for their Reels)
   python3 ig_reels.py post-next      post the next clip as a Reel (respects daily limit), then move to posted
@@ -75,6 +77,7 @@ DEFAULTS = {
     "STORY_SECONDS": "6",      # length of each highlight Story
     "STORY_MAX": "3",          # most Stories per rally (one per strong highlight)
     "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
+    "PLAY_REPLAY": "1",         # best-play Stories end with a slow-motion replay
     "VIDEO_MODE": "original",
     "HDR_TO_SDR": "0",          # 1 = re-encode iPhone HDR clips as standard video (only if Instagram rejects HDR)   # original = post the clip untouched; intro = add animated intro (re-encodes)
     "FFMPEG": "",
@@ -1522,13 +1525,128 @@ def cmd_post_status(cfg, d):
         sys.exit(1)
     log(d, "   Done. Clip stays in inprogress; run post-next to post the Reel.")
 
+# ------------------------------------------------ best plays (from best_plays.py) as Stories
+PLAY_LABELS = {
+    "smash": ["SMASH!", "BOOM!", "HIGH FLYER", "UP AT THE NET", "SENT IT", "SKY BALL"],
+    "dive": ["WHAT A DIVE", "FULL LAYOUT", "SAND? WHAT SAND?", "NOT TOUCHING THE GROUND TODAY"],
+    "dig": ["BIG DIG", "GREAT RECEIVE", "HOW DID THAT COME BACK?", "DIG OF THE NIGHT"],
+    "hit": ["NICE HIT", "TOP PLAY"],
+}
+
+
+def plays_dirs(cfg):
+    base = os.path.join(cfg["OUTPUTS_DIR"], "plays")
+    a, b = os.path.join(base, "inprogress"), os.path.join(base, "posted")
+    os.makedirs(a, exist_ok=True); os.makedirs(b, exist_ok=True)
+    return a, b
+
+
+def plays_queue(cfg):
+    a, _ = plays_dirs(cfg)
+    return sorted((os.path.join(a, n) for n in os.listdir(a) if n.endswith(".mp4") and not n.startswith(".")),
+                  key=lambda p: (os.path.getmtime(p), p))
+
+
+def build_play_story(cfg, d, clip, out):
+    """1080x1920 Story: square crop on the player at native resolution (no upscaling),
+    a label like SMASH! / BIG DIG on top, then a slow-motion replay of the moment."""
+    meta_p = os.path.splitext(clip)[0] + ".json"
+    pm = json.load(open(meta_p)) if os.path.exists(meta_p) else {}
+    kind = pm.get("kind", "hit")
+    dur, w, h = probe(cfg, clip)
+    side = min(w, h)
+    box = pm.get("box") or [0.4, 0.3, 0.6, 0.9]
+    cx = (box[0] + box[2]) / 2 * w
+    x = int(min(max(cx - side / 2, 0), w - side)) // 2 * 2
+    mt = float(pm.get("moment", dur * 0.55))
+    r0, r1 = max(0.0, mt - 1.2), min(dur, mt + 0.9)          # replay window
+    slow = 2.0 if cfg.get("PLAY_REPLAY", "1") == "1" else 0
+    label = pick_fresh(d, "play_label_" + kind, PLAY_LABELS.get(kind, PLAY_LABELS["hit"]))
+    lab_png = os.path.join(d["work"], "_play_label.png")
+    _text_png(label, 110, (255, 255, 255, 255), 1000).save(lab_png)
+    tags = []
+    info = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-i", clip], capture_output=True).stderr.decode(errors="ignore")
+    m = re.search(r"yuv420p(?:10le)?\((?:tv|pc), (\w+)/(\w+)/([\w-]+)", info)
+    if m:
+        tags = ["-colorspace", m[1], "-color_primaries", m[2], "-color_trc", m[3], "-color_range", "tv"]
+    fg = f"crop={side}:{side}:{x}:0,scale=1080:1080:flags=lanczos"
+    if slow:
+        fc = (f"[0:v]split=2[m][r];[r]trim={r0:.2f}:{r1:.2f},setpts={slow}*(PTS-STARTPTS)[rs];"
+              f"[m][rs]concat=n=2:v=1:a=0,split[a][b];")
+        total = dur + (r1 - r0) * slow
+    else:
+        fc = "[0:v]split[a][b];"
+        total = dur
+    fc += ("[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=30,"
+           f"eq=brightness=-0.15[bg];[b]{fg}[fg];[bg][fg]overlay=0:(H-h)/2[v1];"
+           "[1:v]format=rgba,fade=t=in:st=0.1:d=0.3:alpha=1[t];"
+           "[v1][t]overlay=x=(W-w)/2:y=(H-1080)/2-h-40:shortest=1,format=yuv420p[v];"
+           f"[0:a]apad=whole_dur={total:.2f}[au]")
+    has_audio = "Audio:" in info
+    args = ["-i", clip, "-loop", "1", "-i", lab_png, "-filter_complex",
+            fc if has_audio else fc.rsplit(";", 1)[0], "-map", "[v]"]
+    args += ["-map", "[au]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000"] if has_audio else []
+    ff(cfg, *args, "-t", f"{total:.2f}", "-c:v", "libx264", "-preset", "slow", "-crf", "19",
+       "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p", "-r", "30", *tags,
+       "-movflags", "+faststart", out)
+    return out, label
+
+
+def cmd_preview_play(cfg, d):
+    q = plays_queue(cfg)
+    if not q:
+        print("No plays waiting. Run: python3 best_plays.py"); return
+    out = os.path.join(d["work"], "play_story_preview.mp4")
+    _, label = build_play_story(cfg, d, q[0], out)
+    print(f"Preview of {os.path.basename(q[0])} ({label}): {out}")
+
+
+def cmd_post_play(cfg, d, n=1):
+    """Post the next best play(s) from outputs/plays/inprogress as Stories, then move them to plays/posted."""
+    if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
+        sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
+    if os.path.exists(os.path.join(d["work"], ".paused")):
+        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    _, done = plays_dirs(cfg)
+    for k in range(n):
+        q = plays_queue(cfg)
+        if not q:
+            log(d, "No plays waiting in plays/inprogress. Run: python3 best_plays.py"); return
+        clip = q[0]
+        name = os.path.splitext(os.path.basename(clip))[0]
+        wd = os.path.join(d["work"], "play_" + name)
+        os.makedirs(wd, exist_ok=True)
+        story, label = build_play_story(cfg, d, clip, os.path.join(wd, "story.mp4"))
+        log(d, f"Posting play Story {os.path.basename(clip)} ({label})")
+        try:
+            sid, _ = publish_story(cfg, story)
+        except Exception as e:
+            log(d, f"   Story FAILED: {e}")
+            if "OAuthException" in str(e) or "blocked" in str(e).lower():
+                open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+            sys.exit(1)
+        for ext in (".mp4", ".jpg", ".json"):
+            src = os.path.join(os.path.dirname(clip), name + ext)
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(done, name + ext))
+        json.dump({"story_id": sid, "label": label, "posted_at": dt.datetime.now().isoformat(timespec="seconds")},
+                  open(os.path.join(done, name + ".posted.json"), "w"), indent=2)
+        shutil.rmtree(wd, ignore_errors=True)
+        log(d, f"   Posted ({sid}) -> plays/posted/")
+        if k < n - 1:
+            time.sleep(30)
+
 
 def main():
     ensure_titles()
     cfg = load_config()
     d = dirs(cfg)
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if cmd == "post-animated":
+    if cmd == "post-play":
+        cmd_post_play(cfg, d, int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 1)
+    elif cmd == "preview-play":
+        cmd_preview_play(cfg, d)
+    elif cmd == "post-animated":
         cmd_post_animated(cfg, d)
     elif cmd == "preview-carousel":
         cmd_preview_carousel(cfg, d)

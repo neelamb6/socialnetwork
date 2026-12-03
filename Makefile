@@ -26,6 +26,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
         detect detect-force detect-one detect-list \
         ig-status ig-preview ig-reel ig-stories ig-stories-again \
         ig-carousel-preview ig-carousel ig-animated ig-resume \
+        plays plays-list plays-force plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
         cron-show cron-install cron-remove update
 
@@ -76,6 +77,19 @@ detect-list: ## only list rallies of VIDEO=... (no cutting)
 	@[ -n "$(VIDEO)" ] || { echo "usage: make detect-list VIDEO=/path/IMG_1234.MOV"; exit 1; }
 	$(PY) $(REPO)/volley_highlights.py "$(VIDEO)" --min-rally $(MIN_RALLY) --no-cut
 
+##@ Best plays  (inputs -> outputs/plays/inprogress, smash / dive / dig clips)
+plays: ## find best plays in new input videos and cut short clips
+	/usr/bin/flock -w 7200 /tmp/volley_detect.lock $(PY) $(REPO)/best_plays.py
+
+plays-list: ## only list the best plays it would cut (VIDEO=name optional)
+	$(PY) $(REPO)/best_plays.py $(VIDEO) --list
+
+plays-force: ## re-scan videos already scanned
+	$(PY) $(REPO)/best_plays.py $(VIDEO) --force
+
+plays-queue: ## list play clips waiting to be posted
+	@ls -1tr $(OUTPUTS)/plays/inprogress 2>/dev/null | grep mp4 || echo "(empty)"
+
 ##@ Instagram
 ig-status: ## queue, posts today, token check
 	$(IG) status
@@ -100,6 +114,12 @@ ig-carousel: ## post the photo carousel
 
 ig-animated: ## post next video from outputs/animated/inprogress
 	$(IG) post-animated
+
+ig-play-preview: ## build the next best-play Story (no posting)
+	$(IG) preview-play
+
+ig-play: ## post the next best play as a Story (N=2 for two)
+	$(IG) post-play $(if $(filter command line,$(origin N)),$(N),1)
 
 ig-resume: ## clear the pause after fixing a token/blocked error
 	rm -f $(OUTPUTS)/.ig_work/.paused && echo "Instagram posting resumed"

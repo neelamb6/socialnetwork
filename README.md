@@ -20,6 +20,7 @@ volleyball/
 | `run_volley_highlights.sh` | Runs the detector on every video in `inputs/` and writes clips to `outputs/inprogress/` |
 | `ig_reels.py` | Instagram poster: Reels, highlight Stories, photo carousels, animated Reels, daily schedule |
 | `yt_posts.py` | YouTube poster: full videos from `inputs/`, Shorts from rally clips, daily schedule |
+| `best_plays.py` | Finds the best single plays (smash, dive, big dig) in full input videos and cuts 5-6 s clips into `outputs/plays/inprogress/` |
 | `ig_titles.tar.gz` | Title graphics, unpacked automatically on first run |
 
 ## Quick start with make
@@ -58,6 +59,23 @@ python3 ig_reels.py install-schedule     # 5 Reels a day (macOS launchd)
 ```
 Clips are posted untouched (original quality and colors). Covers are 9:16 with the
 title and action inside the center 3:4 area so they look right on the profile grid.
+
+## Best plays as Stories (`best_plays.py` + `ig_reels.py post-play`)
+```
+python3 -m pip install --user ultralytics   # once: free body-pose model
+make plays            # scan new inputs -> outputs/plays/inprogress/<video>_play_03_smash.mp4 (+ .jpg)
+make plays-list       # only print what it found
+make ig-play-preview  # build the next Story without posting
+make ig-play          # post the next play as a Story, then move it to plays/posted
+```
+How plays are found: a fast motion scan of the whole video picks the busiest moments, then the
+pose model checks each one: arms above the head while off the ground = smash/block, body laid
+out on the sand = dive, very low stance with arms together = dig/receive. Near-side players and
+bigger moves score higher. Delete any clip (and its .jpg/.json) you don't like before it posts.
+Each Story is a square, native-resolution crop on the player with a label (SMASH!, FULL LAYOUT,
+BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
+Settings in `ig_config.env`: `PLAYS_PER_VIDEO=8`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`.
+About 10-15 min per hour of video on a laptop CPU.
 
 ## YouTube (`yt_posts.py`)
 One-time setup in Google Cloud: create a project, enable YouTube Data API v3,
