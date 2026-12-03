@@ -1,0 +1,17 @@
+# secrets
+ig_config.env
+yt_config.env
+client_secret*.json
+yt_token.json
+*.env
+!*.example.env
+# generated / large
+ig_titles/
+*.pt
+.ig_work/
+.yt_work/
+__pycache__/
+*.mp4
+*.mov
+*.MOV
+.DS_Store

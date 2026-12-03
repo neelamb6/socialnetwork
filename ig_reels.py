@@ -1,0 +1,1529 @@
+#!/usr/bin/env python3
+"""
+ig_reels.py - post volleyball rally clips to Instagram as Reels, 5 per day.
+
+For each clip in outputs/inprogress (oldest first):
+  1. A cover artwork is made from a frame of the rally using one of 8 local
+     ffmpeg styles (neon, comic, cinematic...), rotated so posts look different.
+     (Optional: set GEMINI_API_KEY to use Gemini AI art instead.)
+  2. ffmpeg builds a short animated intro (slow zoom + title fade) from that
+     artwork and joins it to the front of the clip. A frame of the intro is
+     used as the Reel cover, so every Reel gets a new AI cover.
+  3. A caption is picked from a built-in list (no repeats in recent posts),
+     with the rally length filled in. Gemini is used only if a key is set.
+  4. The video is uploaded directly to Instagram (resumable upload, no public
+     hosting needed) and published.
+  5. The original clip is moved to outputs/posted, with a small .json record.
+
+Commands
+  python3 ig_reels.py preview  [N]   build intro/cover/caption for next N clips, no posting
+  python3 ig_reels.py post-status    post one short Story per highlight of the next clip (clip stays in inprogress)
+  python3 ig_reels.py post-animated     post the next AI-animated video from outputs/animated/inprogress
+  python3 ig_reels.py preview-carousel  make the photo post from the next 10 queued clips (no posting)
+  python3 ig_reels.py post-carousel     post it (clips stay in inprogress for their Reels)
+  python3 ig_reels.py post-next      post the next clip as a Reel (respects daily limit), then move to posted
+  python3 ig_reels.py status         show queue, today's count, settings
+  python3 ig_reels.py install-schedule / remove-schedule
+                                     macOS launchd timer that runs post-next at POST_TIMES
+
+Settings: ig_config.env next to this script (see ig_config.example.env).
+Needs only Python 3 standard library + ffmpeg.
+"""
+import base64, datetime as dt, json, os, random, re, shutil, subprocess, sys, time
+import urllib.parse, urllib.request, urllib.error
+
+import ssl
+
+
+def _ssl_ctx():
+    # python.org Python on macOS ships without CA certs; use the system bundle.
+    for ca in ("/etc/ssl/cert.pem", "/opt/homebrew/etc/ca-certificates/cert.pem",
+               "/usr/local/etc/openssl@3/cert.pem"):
+        if os.path.exists(ca):
+            return ssl.create_default_context(cafile=ca)
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        return ssl.create_default_context()
+
+
+SSL_CTX = _ssl_ctx()
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(HERE, "ig_config.env")
+
+DEFAULTS = {
+    "IG_USER_ID": "",
+    "IG_ACCESS_TOKEN": "",
+    "GEMINI_API_KEY": "",
+    "GRAPH_HOST": "https://graph.facebook.com",
+    "GRAPH_VERSION": "v25.0",
+    "OUTPUTS_DIR": "/Users/samba/Documents/artifacts/volleyball/outputs",
+    "POSTS_PER_DAY": "5",
+    "POST_TIMES": "09:00,12:00,15:00,18:00,21:00",
+    "CLIP_PATTERN": "_rally_",          # only files containing this are posted
+    "INCLUDE_HIGHLIGHT_REELS": "0",
+    "SHARE_TO_FEED": "1",
+    "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
+    "GEMINI_TEXT_MODEL": "gemini-3.5-flash-lite",
+    "HASHTAGS": "#volleyball #beachvolleyball #rally #sandvolleyball #volleyballlife",
+    "INTRO_SECONDS": "2.5",
+    "COVER_ZOOM": "1.35",       # zoom toward the action on the cover (1.0 = full frame)
+    "CAROUSEL_SIZE": "10",      # photos per carousel post (Instagram allows 2-10)
+    "STORY_BEFORE_REEL": "0",   # 1 = post-next also posts the Story first (else use post-status)
+    "STORY_SECONDS": "6",      # length of each highlight Story
+    "STORY_MAX": "3",          # most Stories per rally (one per strong highlight)
+    "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
+    "VIDEO_MODE": "original",
+    "HDR_TO_SDR": "0",          # 1 = re-encode iPhone HDR clips as standard video (only if Instagram rejects HDR)   # original = post the clip untouched; intro = add animated intro (re-encodes)
+    "FFMPEG": "",
+}
+
+FONT_CANDIDATES = [
+    "/System/Library/Fonts/Supplemental/Arial Black.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/System/Library/Fonts/Helvetica.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+]
+
+STYLES = [
+    "explosive comic-book action poster with halftone dots and speed lines",
+    "neon synthwave night scene with glowing magenta and cyan rim light",
+    "bold sports-magazine cover look, dramatic stadium lighting, high contrast",
+    "painterly watercolor splash with dynamic brush strokes",
+    "retro 80s arcade style with chrome highlights and sunset gradient",
+    "cinematic movie-poster look, golden hour glow, lens flare",
+    "graphic pop-art with bold flat colors and thick outlines",
+    "electric energy theme with lightning arcs around the ball",
+]
+
+# Local cover "art" styles: pure ffmpeg filters, no AI service needed.
+LOCAL_STYLES = {   # gentle looks: lift color/mood, keep skin tones natural
+    "natural_pop": "eq=saturation=1.15:contrast=1.05,unsharp=5:5:0.6",
+    "cinematic":   "colorbalance=bs=0.08:bh=-0.05:rh=0.03,eq=contrast=1.06:saturation=1.1,vignette=PI/5",
+    "warm_evening":"colorbalance=rm=0.04:bm=-0.03,eq=saturation=1.1:contrast=1.04,vignette=PI/5",
+    "cool_night":  "colorbalance=bs=0.06:bm=0.03,eq=saturation=1.1:contrast=1.05,vignette=PI/5",
+    "crisp":       "eq=contrast=1.08:saturation=1.08,unsharp=7:7:0.9,vignette=PI/6",
+}
+
+CAPTIONS = [
+    "{s} seconds of pure hustle. Who won this one?",
+    "This rally refused to end.",
+    "Nobody let this ball drop.",
+    "Night volleyball hits different.",
+    "Watch till the end, this one is worth it.",
+    "Dig, set, repeat. {s} seconds of it.",
+    "When both sides refuse to give up a point.",
+    "Long rally, tired legs, zero regrets.",
+    "That moment the whole court holds its breath.",
+    "{s} seconds and nobody quit. Respect.",
+    "Sand, lights, and a rally that would not stop.",
+    "Point of the night? You decide.",
+    "Pure effort on both sides of the net.",
+    "Keep it up, keep it up, keep it up...",
+    "This is why we play under the lights.",
+    "How many touches can you count?",
+    "Endless rally energy.",
+    "One point. {s} seconds. All heart.",
+]
+
+TITLES = ["EPIC RALLY", "RALLY TIME", "DON'T BLINK", "NONSTOP RALLY", "WAIT FOR IT",
+          "LONG RALLY", "POINT OF THE NIGHT", "NO GIVING UP"]
+
+
+# ---------------------------------------------------------------- config
+def load_config():
+    cfg = dict(DEFAULTS)
+    if os.path.exists(CONFIG_FILE):
+        for line in open(CONFIG_FILE):
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+    for k in DEFAULTS:
+        if os.environ.get(k):
+            cfg[k] = os.environ[k]
+    if not cfg["FFMPEG"]:
+        cfg["FFMPEG"] = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+    return cfg
+
+
+def dirs(cfg):
+    out = cfg["OUTPUTS_DIR"]
+    d = {"inprogress": os.path.join(out, "inprogress"),
+         "posted": os.path.join(out, "posted"),
+         "work": os.path.join(out, ".ig_work"),
+         "log": os.path.join(out, "logs", "instagram.log")}
+    for k in ("posted", "work"):
+        os.makedirs(d[k], exist_ok=True)
+    os.makedirs(os.path.dirname(d["log"]), exist_ok=True)
+    return d
+
+
+def log(d, msg):
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}"
+    print(line)
+    with open(d["log"], "a") as f:
+        f.write(line + "\n")
+
+
+# ---------------------------------------------------------------- queue
+def queue(cfg, d):
+    files = []
+    for n in os.listdir(d["inprogress"]):
+        if not n.lower().endswith((".mp4", ".mov")) or n.startswith("."):
+            continue
+        is_reel = "highlight_reel" in n
+        if cfg["CLIP_PATTERN"] in n or (is_reel and cfg["INCLUDE_HIGHLIGHT_REELS"] == "1"):
+            files.append(os.path.join(d["inprogress"], n))
+    files.sort(key=lambda p: (os.path.getmtime(p), p))
+    return files
+
+
+def posted_today(d):
+    today = dt.date.today().isoformat()
+    n = 0
+    for f in os.listdir(d["posted"]):
+        if f.endswith(".json"):
+            try:
+                if json.load(open(os.path.join(d["posted"], f))).get("posted_at", "")[:10] == today:
+                    n += 1
+            except Exception:
+                pass
+    return n
+
+
+# ---------------------------------------------------------------- ffmpeg helpers
+def ff(cfg, *args):
+    r = subprocess.run([cfg["FFMPEG"], "-v", "error", "-y", *args],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode:
+        err = r.stderr.decode(errors="ignore").strip().splitlines()
+        raise RuntimeError("ffmpeg failed: " + " | ".join(err[:4]))
+
+
+def probe(cfg, path):
+    r = subprocess.run([cfg["FFMPEG"], "-i", path], stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    t = r.stderr.decode(errors="ignore")
+    m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", t)
+    dur = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else 0
+    m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", t)
+    w, h = (int(m[1]), int(m[2])) if m else (1920, 1080)
+    rot = re.search(r"rotat(?:e|ion)\s*[:=]\s*(-?\d+)", t)
+    if rot and abs(int(rot[1])) in (90, 270):
+        w, h = h, w
+    return dur, w, h
+
+
+def is_hlg(cfg, path):
+    r = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-i", path], stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    t = r.stderr.decode(errors="ignore")
+    return "arib-std-b67" in t or "smpte2084" in t
+
+
+def hlg_cube():
+    """3D LUT: iPhone HLG (BT.2020) -> SDR BT.709, with soft highlight roll-off so
+    faces under bright lights keep their detail instead of turning white."""
+    path = os.path.join(HERE, "ig_titles", "hlg_to_sdr.cube")
+    if os.path.exists(path):
+        return path
+    import math
+    a, b, c = 0.17883277, 0.28466892, 0.55991073
+    def inv_oetf(e):
+        return e * e / 3 if e <= 0.5 else (math.exp((e - c) / a) + b) / 12
+    M = [[1.6605, -0.5876, -0.0728], [-0.1246, 1.1329, -0.0083], [-0.0182, -0.1006, 1.1187]]
+    def tone(y):  # y in nits/203 scale -> 0..1
+        y *= 0.78
+        k = 0.72
+        return y if y <= k else k + (1 - k) * (1 - math.exp(-(y - k) / (1 - k)))
+    N = 33
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(f"LUT_3D_SIZE {N}\n")
+        for bi in range(N):
+            for gi in range(N):
+                for ri in range(N):
+                    R, G, B = (inv_oetf(ri / (N - 1)), inv_oetf(gi / (N - 1)), inv_oetf(bi / (N - 1)))
+                    Ys = 0.2627 * R + 0.6780 * G + 0.0593 * B
+                    g = Ys ** 0.2 if Ys > 0 else 0.0           # HLG system gamma 1.2
+                    R, G, B = R * g, G * g, B * g                 # display light, 1.0 = 1000 nits
+                    rgb = [sum(M[i][j] * v for j, v in enumerate((R, G, B))) for i in range(3)]
+                    rgb = [max(0.0, v * 1000 / 203) for v in rgb]   # 203 nits = reference white
+                    Y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+                    sc = tone(Y) / Y if Y > 1e-6 else 0.78
+                    out = [min(1.0, v * sc) ** (1 / 2.4) for v in rgb]
+                    f.write("%.5f %.5f %.5f\n" % tuple(out))
+    return path
+
+
+def sdr_filter(cfg, path):
+    """Filter prefix that converts HDR frames to normal SDR colors (no-op for SDR)."""
+    if not is_hlg(cfg, path):
+        return ""
+    lut = hlg_cube().replace("\\", "/").replace(":", "\\:")
+    return (f"scale=in_color_matrix=bt2020:in_range=tv:out_range=pc,format=gbrp,"
+            f"lut3d=file='{lut}',format=yuv420p,")
+
+
+def frame(cfg, video, t, out, width=1280):
+    vf = f"scale={width}:-2"   # plain frame: natural skin tones
+    ff(cfg, "-ss", f"{t:.2f}", "-i", video, "-frames:v", "1", "-vf", vf, "-q:v", "2", out)
+
+
+def font():
+    for f in FONT_CANDIDATES:
+        if os.path.exists(f):
+            return f
+    return None
+
+
+TITLE_DIR = os.path.join(HERE, "ig_titles")
+
+
+def ensure_titles():
+    arc = os.path.join(HERE, "ig_titles.tar.gz")
+    if not os.path.exists(os.path.join(TITLE_DIR, ".v4")) and os.path.exists(arc):
+        import tarfile
+        with tarfile.open(arc) as t:
+            t.extractall(HERE)
+
+
+def slug(t):
+    return re.sub(r"[^a-z0-9]+", "_", t.lower()).strip("_")
+
+
+def has_filter(cfg, name):
+    r = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-filters"], stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL)
+    return f" {name} " in r.stdout.decode(errors="ignore")
+
+
+def esc(s):
+    return s.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\u2019").replace("%", "\\%")
+
+
+# ---------------------------------------------------------------- Gemini
+def gemini(cfg, model, parts, image=False, aspect="16:9"):
+    body = {"model": model, "input": parts}
+    if image:
+        body["response_format"] = {"type": "image", "aspect_ratio": aspect, "image_size": "1K"}
+    req = urllib.request.Request(
+        "https://generativelanguage.googleapis.com/v1beta/interactions",
+        data=json.dumps(body).encode(), method="POST",
+        headers={"x-goog-api-key": cfg["GEMINI_API_KEY"], "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, context=SSL_CTX, timeout=180) as r:
+        return json.loads(r.read())
+
+
+def find_image(obj):
+    """Return base64 image data from anywhere in a Gemini response."""
+    if isinstance(obj, dict):
+        oi = obj.get("output_image")
+        if isinstance(oi, dict) and oi.get("data"):
+            return oi["data"]
+        mt = str(obj.get("mime_type") or obj.get("mimeType") or "")
+        if mt.startswith("image/") and isinstance(obj.get("data"), str):
+            return obj["data"]
+        for v in obj.values():
+            r = find_image(v)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in reversed(obj):
+            r = find_image(v)
+            if r:
+                return r
+    return None
+
+
+def find_text(obj):
+    if isinstance(obj, dict):
+        if isinstance(obj.get("output_text"), str):
+            return obj["output_text"]
+        out = obj.get("outputs") or obj.get("output")
+        if out is not None:
+            t = find_text(out)
+            if t:
+                return t
+        if obj.get("type") == "text" and isinstance(obj.get("text"), str):
+            return obj["text"]
+        for k, v in obj.items():
+            if k in ("input",):
+                continue
+            t = find_text(v)
+            if t:
+                return t
+    elif isinstance(obj, list):
+        for v in reversed(obj):
+            t = find_text(v)
+            if t:
+                return t
+    return None
+
+
+def b64(path):
+    return base64.b64encode(open(path, "rb").read()).decode()
+
+
+def ai_artwork(cfg, ref_jpg, out_png, style):
+    prompt = (f"Turn this beach volleyball game photo into a striking social-media cover artwork, "
+              f"style: {style}. Keep it clearly beach volleyball at night: players, net, the ball "
+              f"flying high. Dynamic, energetic, vivid colors. Leave the center-lower third "
+              f"relatively clean for a title. Do NOT add any text, letters, logos or watermarks.")
+    resp = gemini(cfg, cfg["GEMINI_IMAGE_MODEL"],
+                  [{"type": "text", "text": prompt},
+                   {"type": "image", "mime_type": "image/jpeg", "data": b64(ref_jpg)}],
+                  image=True, aspect="16:9")
+    data = find_image(resp)
+    if not data:
+        raise RuntimeError("Gemini returned no image: " + json.dumps(resp)[:300])
+    open(out_png, "wb").write(base64.b64decode(data))
+
+
+def ai_caption(cfg, frames, length_s, title):
+    prompt = (f"These are frames from a {length_s:.0f}-second beach volleyball rally filmed at night "
+              f"in a recreational game. Write ONE short, fun Instagram Reel caption (max 15 words) "
+              f"that matches what you see. Plain, friendly, at most one emoji. No hashtags, "
+              f"no quotes. Reply with the caption only.")
+    parts = [{"type": "text", "text": prompt}]
+    for f in frames:
+        parts.append({"type": "image", "mime_type": "image/jpeg", "data": b64(f)})
+    t = find_text(gemini(cfg, cfg["GEMINI_TEXT_MODEL"], parts)) or ""
+    t = t.strip().strip('"').splitlines()[0] if t.strip() else ""
+    if not t:
+        raise RuntimeError("empty caption")
+    return t
+
+
+def pick_fresh(d, key, options):
+    """Pick an option not used in the most recent posts (history in work dir)."""
+    hist_path = os.path.join(d["work"], "history.json")
+    try:
+        hist = json.load(open(hist_path))
+    except Exception:
+        hist = {}
+    used = hist.get(key, [])
+    keep = max(1, len(options) // 2)
+    fresh = [o for o in options if o not in used[-keep:]] or list(options)
+    choice = random.choice(fresh)
+    hist[key] = (used + [choice])[-50:]
+    json.dump(hist, open(hist_path, "w"))
+    return choice
+
+
+def local_caption(d, length_s):
+    return pick_fresh(d, "caption", CAPTIONS).format(s=f"{length_s:.0f}")
+
+
+def local_artwork(cfg, d, ref_jpg, out_png):
+    style = pick_fresh(d, "style", list(LOCAL_STYLES))
+    ff(cfg, "-i", ref_jpg, "-filter_complex", f"[0:v]{LOCAL_STYLES[style]}[o]", "-map", "[o]", out_png)
+    return style
+
+
+# ---------------------------------------------------------------- build reel
+def build(cfg, d, clip, force=False):
+    """Create work/<name>/{art.png, cover.jpg, reel.mp4, meta.json}. Returns meta."""
+    name = os.path.splitext(os.path.basename(clip))[0]
+    wd = os.path.join(d["work"], name)
+    meta_path = os.path.join(wd, "meta.json")
+    if os.path.exists(meta_path) and not force:
+        return json.load(open(meta_path))
+    os.makedirs(wd, exist_ok=True)
+
+    dur, w, h = probe(cfg, clip)
+    # Instagram: max 1920 px wide. Keep landscape, even dimensions.
+    if w > 1920:
+        h = int(h * 1920 / w); w = 1920
+    w -= w % 2; h -= h % 2
+
+    style = random.choice(STYLES)
+    title = pick_fresh(d, "title", TITLES)
+    ref = os.path.join(wd, "ref.jpg")
+    frame(cfg, clip, min(dur * 0.4, max(0, dur - 1)), ref)
+    shots = []
+    for i, p in enumerate((0.2, 0.5, 0.8)):
+        f = os.path.join(wd, f"f{i}.jpg"); frame(cfg, clip, dur * p, f, 640); shots.append(f)
+
+    art = os.path.join(wd, "art.png")
+    ai_ok = False
+    if cfg["GEMINI_API_KEY"]:
+        try:
+            ai_artwork(cfg, ref, art, style); ai_ok = True
+        except Exception as e:
+            log(d, f"   AI artwork failed for {name}, using styled frame: {e}")
+    if not ai_ok:
+        style = "local:" + local_artwork(cfg, d, ref, art)
+
+    caption_line = None
+    if cfg["GEMINI_API_KEY"]:
+        try:
+            caption_line = ai_caption(cfg, shots, dur, title)
+        except Exception as e:
+            log(d, f"   AI caption failed for {name}: {e}")
+    caption_line = caption_line or local_caption(d, dur)
+    caption = f"{caption_line}\n\n{cfg['HASHTAGS']}"
+
+    if cfg["VIDEO_MODE"] == "original":
+        return build_cover_only(cfg, d, clip, wd, meta_path, art, title, style, ai_ok, caption, dur, w, h)
+
+    # ---- animated intro: slow zoom on artwork + title/subtitle fade-in
+    T = float(cfg["INTRO_SECONDS"]); fps = 30; frames_n = int(T * fps)
+    fs = max(40, h // 9)
+    sub = f"{dur:.0f} SECOND RALLY"
+    zoom = (f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,crop={w * 2}:{h * 2},"
+            f"zoompan=z='min(1.0+0.0016*on,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+            f":d={frames_n}:s={w}x{h}:fps={fps},format=yuv420p,fade=t=in:st=0:d=0.3")
+    intro = os.path.join(wd, "intro.mp4")
+    inputs = ["-loop", "1", "-i", art, "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]
+    fnt = font()
+    if has_filter(cfg, "drawtext") and fnt:
+        fc = (f"[0:v]{zoom},drawtext=fontfile='{fnt}':text='{esc(title)}':fontsize={fs}:fontcolor=white"
+              f":borderw={max(3, fs // 14)}:bordercolor=black@0.85:x=(w-tw)/2:y=h*0.58"
+              f":alpha='min(1,max(0,(t-0.3)/0.5))'"
+              f",drawtext=fontfile='{fnt}':text='{esc(sub)}':fontsize={fs // 2}:fontcolor=#FFD84D"
+              f":borderw={max(2, fs // 24)}:bordercolor=black@0.85:x=(w-tw)/2:y=h*0.58+{int(fs * 1.15)}"
+              f":alpha='min(1,max(0,(t-0.7)/0.5))'[v]")
+    else:
+        # pre-rendered transparent title images (made for 1080p, scaled to fit)
+        t1 = os.path.join(TITLE_DIR, f"title_{slug(title)}.png")
+        t2 = os.path.join(TITLE_DIR, f"sub_{int(round(dur))}.png")
+        k = h / 1080
+        if os.path.exists(t1) and os.path.exists(t2):
+            inputs += ["-loop", "1", "-i", t1, "-loop", "1", "-i", t2]
+            fc = (f"[0:v]{zoom}[bg];"
+                  f"[2:v]scale=iw*{k:.3f}:-1,format=rgba,fade=t=in:st=0.3:d=0.5:alpha=1[t1];"
+                  f"[3:v]scale=iw*{k:.3f}:-1,format=rgba,fade=t=in:st=0.7:d=0.5:alpha=1[t2];"
+                  f"[bg][t1]overlay=x=(W-w)/2:y=H*0.52:shortest=1[a1];"
+                  f"[a1][t2]overlay=x=(W-w)/2:y=H*0.52+{int(160 * k)}:shortest=1,format=yuv420p[v]")
+        else:
+            log(d, f"   title images missing in {TITLE_DIR}; intro without text")
+            fc = f"[0:v]{zoom}[v]"
+    ff(cfg, *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "1:a", "-t", f"{T}",
+       "-c:v", "libx264", "-preset", "medium", "-crf", "20", "-r", str(fps),
+       "-c:a", "aac", "-b:a", "128k", "-ar", "48000", intro)
+
+    # ---- body: normalize clip, crossfade from intro
+    reel = os.path.join(wd, "reel.mp4")
+    xf = 0.4
+    fc = (f"[1:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,"
+          f"fps={fps},format=yuv420p,setsar=1,settb=AVTB[b];[0:v]fps={fps},format=yuv420p,setsar=1,settb=AVTB[a];"
+          f"[a][b]xfade=transition=fade:duration={xf}:offset={T - xf}[v];"
+          f"[1:a]aresample=48000,aformat=channel_layouts=stereo[ba];"
+          f"[0:a][ba]acrossfade=d={xf}[au]")
+    ff(cfg, "-i", intro, "-i", clip, "-filter_complex", fc, "-map", "[v]", "-map", "[au]",
+       "-c:v", "libx264", "-preset", "medium", "-crf", "21", "-maxrate", "20M", "-bufsize", "40M",
+       "-profile:v", "high", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+       "-movflags", "+faststart", reel)
+
+    cover_ms = int((T - 0.6) * 1000)  # title fully visible here
+    cover = os.path.join(wd, "cover.jpg")
+    frame(cfg, reel, cover_ms / 1000, cover, w)
+    size_mb = os.path.getsize(reel) / 1e6
+    if size_mb > 295:
+        raise RuntimeError(f"reel is {size_mb:.0f} MB, over Instagram's 300 MB limit")
+
+    meta = {"clip": os.path.basename(clip), "title": title, "style": style, "ai_art": ai_ok,
+            "caption": caption, "cover_ms": cover_ms, "reel": reel, "cover": cover,
+            "duration": round(dur + T - xf, 1), "size_mb": round(size_mb, 1)}
+    json.dump(meta, open(meta_path, "w"), indent=2)
+    return meta
+
+
+def best_action_frame(cfg, clip, dur, fps=10, W=320, H=180, all_peaks=False):
+    """Find the most eye-catching moment: the biggest burst of local movement
+    (smash, dive, block, jump) that is still sharp. Returns (time_s, cx, cy, ok)
+    with cx/cy = where the action is (0..1 of frame)."""
+    try:
+        import numpy as np
+    except ImportError:
+        return dur * 0.4, 0.5, 0.5, False
+    pr = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-i", clip, "-an", "-vf",
+                           f"fps={fps},scale={W}:{H},format=gray", "-f", "rawvideo", "-"],
+                          stdout=subprocess.PIPE)
+    frames = []
+    while True:
+        b = pr.stdout.read(W * H)
+        if len(b) < W * H:
+            break
+        frames.append(np.frombuffer(b, np.uint8).reshape(H, W).astype(np.float32))
+    pr.wait()
+    n = len(frames)
+    if n < 6:
+        return [dur * 0.4] if all_peaks else (dur * 0.4, 0.5, 0.5, False)
+    G = 8                                    # 8x8 grid of blocks
+    bh, bw = H // G, W // G
+    y0 = int(H * 0.25)                       # ignore high sky (ball alone isn't a player shot)
+    mot = np.zeros(n); sharp = np.zeros(n); where = [(0.5, 0.5)] * n
+    for i in range(1, n):
+        d = np.abs(frames[i] - frames[i - 1])
+        d[:y0] = 0
+        blocks = d[: bh * G, : bw * G].reshape(G, bh, G, bw).mean(axis=(1, 3))
+        # arms/ball up at net height (spike, block, set, serve) count double;
+        # low bursts (dives) count 1.2x; mid-body running counts 1x
+        wrow = np.ones(G)
+        wrow[2:4] = 2.0
+        wrow[6:] = 1.2
+        wb = blocks * wrow[:, None]
+        k = np.unravel_index(np.argmax(wb), wb.shape)
+        mot[i] = wb[k]
+        where[i] = ((k[1] + 0.5) / G, min(0.75, (k[0] + 1.5) / G))
+        f = frames[i]
+        lap = f[1:-1, 1:-1] * 4 - f[:-2, 1:-1] - f[2:, 1:-1] - f[1:-1, :-2] - f[1:-1, 2:]
+        sharp[i] = lap.var()
+    # camera bumps move everything: skip frames where the whole picture moves
+    whole = np.array([0] + [np.abs(frames[i] - frames[i - 1]).mean() for i in range(1, n)])
+    skip = int(fps * 1.0)
+    valid = np.zeros(n, bool); valid[skip:n - skip] = True
+    valid &= whole < (np.median(whole) * 3 + 1)
+    if not valid.any():
+        return [dur * 0.4] if all_peaks else (dur * 0.4, 0.5, 0.5, False)
+    z = lambda a: (a - a[valid].mean()) / (a[valid].std() + 1e-6)
+    peak = np.where(valid, z(mot), -9)
+    if all_peaks:
+        # every strong, separate burst of action (spike, block, dive...) in the rally
+        mx = int(cfg.get("STORY_MAX", "3")); gap = 6 * fps
+        picks = []
+        for i in np.argsort(-peak):
+            if peak[i] < max(2.0, 0.6 * peak.max()) or len(picks) >= mx:
+                break
+            if all(abs(i - p) >= gap for p in picks):
+                picks.append(int(i))
+        if not picks:
+            picks = [int(np.argmax(peak))]
+        return sorted(p / fps for p in picks)
+    best, best_score = None, -1e9
+    for i in np.argsort(-peak)[:6]:          # top action bursts
+        lo, hi = max(skip, i - 3), min(n - skip, i + 4)
+        for j in range(lo, hi):              # sharpest frame around the burst
+            if not valid[j]:
+                continue
+            sc = 1.0 * z(mot)[j] + 0.6 * z(sharp)[j]
+            if sc > best_score:
+                best, best_score = j, sc
+    if best is None:
+        return dur * 0.4, 0.5, 0.5, False
+    cx, cy = where[best]
+    return best / fps, cx, cy, True
+
+
+def _png_h(path):
+    with open(path, "rb") as f:
+        head = f.read(24)
+    return int.from_bytes(head[20:24], "big")
+
+
+def build_cover_only(cfg, d, clip, wd, meta_path, art, title, style, ai_ok, caption, dur, w, h):
+    """Post the clip exactly as recorded (no re-encode, HDR kept) with a generated cover."""
+    reel = os.path.join(wd, "reel.mp4")
+    if os.path.exists(reel):
+        os.remove(reel)
+    if cfg["HDR_TO_SDR"] == "1" and is_hlg(cfg, clip):
+        # Optional: relabel iPhone HDR (HLG) as standard video. Keep every pixel as recorded
+        # (no color math, same size/fps), relabel as standard video, high quality.
+        ff(cfg, "-i", clip, "-map", "0:v:0", "-map", "0:a?",
+           "-vf", "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+           "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
+           "-profile:v", "high", "-color_primaries", "bt709", "-color_trc", "bt709",
+           "-colorspace", "bt709", "-color_range", "tv",
+           "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", reel)
+    else:
+        try:
+            os.link(clip, reel)          # same file, no copy, no quality change
+        except OSError:
+            shutil.copy2(clip, reel)
+    cover = os.path.join(wd, "cover.jpg")
+    # ---- vertical 9:16 cover (1080x1920) built around the best action moment.
+    # Instagram's profile grid shows only the centre 3:4 part (1080x1440), so the
+    # action shot AND the title are kept inside that safe box.
+    t_best, cx, cy, found = best_action_frame(cfg, clip, dur)
+    shot = os.path.join(wd, "action.jpg")
+    zoom = float(cfg.get("COVER_ZOOM", "1.35")) if found else 1.0
+    ch = int(h / zoom) // 2 * 2                  # crop a 3:4 portrait around the action
+    cw = int(ch * 3 / 4) // 2 * 2
+    if cw > w:
+        cw = w // 2 * 2; ch = int(cw * 4 / 3) // 2 * 2
+    x = int(min(max(cx * w - cw / 2, 0), w - cw))
+    y = int(min(max(cy * h - ch * 0.55, 0), h - ch))
+    ff(cfg, "-ss", f"{t_best:.2f}", "-i", clip, "-frames:v", "1",
+       "-vf", f"crop={cw}:{ch}:{x}:{y},scale=1080:1440:flags=lanczos", "-q:v", "2", shot)
+    full = os.path.join(wd, "full.jpg")
+    ff(cfg, "-ss", f"{t_best:.2f}", "-i", clip, "-frames:v", "1", "-vf", "scale=1080:-2", "-q:v", "3", full)
+    style = "local:" + local_artwork(cfg, d, shot, art) + f" @ {t_best:.1f}s"
+    # title goes at the top or bottom of the safe box, away from the action
+    act_y = (cy * h - y) / ch                    # 0 = top of crop, 1 = bottom
+    top = act_y > 0.45
+    t1 = os.path.join(TITLE_DIR, f"vtitle_{slug(title)}.png")
+    t2 = os.path.join(TITLE_DIR, f"vsub_{int(round(dur))}.png")
+    bg = ("[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
+          "gblur=sigma=30,eq=brightness=-0.12[bg];[0:v]scale=1080:1440[fg];"
+          "[bg][fg]overlay=0:240[c]")
+    if os.path.exists(t1) and os.path.exists(t2):
+        if top:
+            fc = (f"{bg};[c][2:v]overlay=x=(W-w)/2:y=262[c2];"
+                  f"[c2][3:v]overlay=x=(W-w)/2:y=262+{_png_h(t1) - 30}[o]")
+        else:
+            sub_y = 1680 - 24 - _png_h(t2)
+            fc = (f"{bg};[c][3:v]overlay=x=(W-w)/2:y={sub_y}[c2];"
+                  f"[c2][2:v]overlay=x=(W-w)/2:y={sub_y - _png_h(t1) + 30}[o]")
+        ff(cfg, "-i", art, "-i", full, "-i", t1, "-i", t2, "-filter_complex", fc,
+           "-map", "[o]", "-frames:v", "1", "-q:v", "2", cover)
+    else:
+        ff(cfg, "-i", art, "-i", full, "-filter_complex", bg.replace("[c]", "[o]"),
+           "-map", "[o]", "-frames:v", "1", "-q:v", "2", cover)
+    size_mb = os.path.getsize(reel) / 1e6
+    if size_mb > 295:
+        raise RuntimeError(f"clip is {size_mb:.0f} MB, over Instagram's 300 MB limit")
+    meta = {"clip": os.path.basename(clip), "title": title, "style": style, "ai_art": ai_ok,
+            "caption": caption, "cover_ms": 0, "reel": reel, "cover": cover,
+            "duration": round(dur, 1), "size_mb": round(size_mb, 1), "mode": "original",
+            "best_t": round(t_best, 2)}
+    json.dump(meta, open(meta_path, "w"), indent=2)
+    return meta
+
+
+def story_moments(cfg, clip, meta):
+    """Times of each separate highlight in the clip (1..STORY_MAX)."""
+    if not meta.get("story_peaks"):
+        dur = probe(cfg, clip)[0]
+        meta["story_peaks"] = [round(t, 2) for t in best_action_frame(cfg, clip, dur, all_peaks=True)]
+    return meta["story_peaks"]
+
+
+def build_story(cfg, d, clip, meta, t_best=None, idx=0):
+    """Short vertical 1080x1920 clip of just one highlight (the play itself)."""
+    wd = os.path.dirname(meta["reel"])
+    out = os.path.join(wd, f"story_{idx}.mp4")
+    if os.path.exists(out):
+        return out
+    dur, w, h = probe(cfg, clip)
+    L = min(float(cfg["STORY_SECONDS"]), max(3.0, dur))
+    if t_best is None:
+        t_best = meta.get("best_t") or best_action_frame(cfg, clip, dur)[0]
+    start = min(max(0.0, t_best - L * 0.55), max(0.0, dur - L))
+    top = os.path.join(TITLE_DIR, f"story_top_{random.randrange(4)}.png")
+    bot = os.path.join(TITLE_DIR, "story_bottom.png") if cfg.get("STORY_BOTTOM_TEXT") == "1" else ""
+    r = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-i", clip], stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    info = r.stderr.decode(errors="ignore")
+    tags = []
+    m = re.search(r"yuv420p\(tv, (\w+)/(\w+)/([\w-]+)", info)
+    if m:   # keep the camera's own color labels so skin tones stay as recorded
+        tags = ["-colorspace", m[1], "-color_primaries", m[2], "-color_trc", m[3], "-color_range", "tv"]
+    fc = ("[0:v]split[a][b];"
+          "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=28,"
+          "eq=brightness=-0.15[bg];"
+          "[b]scale=1080:-2:flags=lanczos[fg];[bg][fg]overlay=0:(H-h)/2[v1]")
+    inputs = ["-ss", f"{start:.2f}", "-t", f"{L:.2f}", "-i", clip]
+    if os.path.exists(top) and not bot:
+        inputs += ["-loop", "1", "-i", top]
+        fc += (";[1:v]format=rgba,fade=t=in:st=0.1:d=0.4:alpha=1[t];"
+               "[v1][t]overlay=x=(W-w)/2:y=330:shortest=1,format=yuv420p[v]")
+    elif os.path.exists(top) and os.path.exists(bot):
+        inputs += ["-loop", "1", "-i", top, "-loop", "1", "-i", bot]
+        fc += (";[1:v]format=rgba,fade=t=in:st=0.2:d=0.5:alpha=1[t];"
+               "[2:v]format=rgba,fade=t=in:st=0.8:d=0.5:alpha=1[u];"
+               "[v1][t]overlay=x=(W-w)/2:y=330:shortest=1[v2];"
+               "[v2][u]overlay=x=(W-w)/2:y=H-430:shortest=1,format=yuv420p[v]")
+    else:
+        fc += ";[v1]format=yuv420p[v]"
+    ff(cfg, *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "0:a?", "-t", f"{L:.2f}",
+       "-c:v", "libx264", "-preset", "slow", "-crf", "20", "-maxrate", "6M", "-bufsize", "12M",
+       "-pix_fmt", "yuv420p", "-r", "30", *tags, "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
+       "-movflags", "+faststart", out)
+    return out
+
+
+def publish_story(cfg, story_path):
+    """Publish a video Story. Uses the temporary link (Instagram login) or direct upload."""
+    folder = os.path.dirname(story_path)
+    if "graph.instagram.com" in cfg["GRAPH_HOST"]:
+        tun = _Tunnel(folder)
+        try:
+            c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media",
+                      {"media_type": "STORIES", "video_url": f"{tun.url}/{os.path.basename(story_path)}"})
+            return wait_and_publish(cfg, c["id"], on_finished=tun.close)
+        finally:
+            tun.close()
+    c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {"media_type": "STORIES", "upload_type": "resumable"})
+    cid = c["id"]
+    uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{cfg['GRAPH_VERSION']}/{cid}"
+    with open(story_path, "rb") as f:
+        data = f.read()
+    req = urllib.request.Request(uri, data=data, method="POST", headers={
+        "Authorization": f"OAuth {cfg['IG_ACCESS_TOKEN']}", "offset": "0", "file_size": str(len(data))})
+    with urllib.request.urlopen(req, context=SSL_CTX, timeout=600) as r:
+        r.read()
+    return wait_and_publish(cfg, cid)
+
+
+# ---------------------------------------------------------------- Instagram
+def graph(cfg, method, path, params=None):
+    url = f"{cfg['GRAPH_HOST']}/{cfg['GRAPH_VERSION']}/{path}"
+    params = dict(params or {}, access_token=cfg["IG_ACCESS_TOKEN"])
+    data = None
+    if method == "GET":
+        url += "?" + urllib.parse.urlencode(params)
+    else:
+        data = urllib.parse.urlencode(params).encode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method), context=SSL_CTX, timeout=120) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Instagram API error {e.code}: {e.read().decode(errors='ignore')[:500]}")
+
+
+def publish(cfg, meta):
+    if "graph.instagram.com" in cfg["GRAPH_HOST"]:
+        return publish_via_tunnel(cfg, meta)   # Instagram Login: URL upload only
+    return publish_resumable(cfg, meta)        # Facebook Login: direct upload
+
+
+def wait_and_publish(cfg, cid, on_finished=None):
+    for _ in range(90):  # up to ~15 min
+        s = graph(cfg, "GET", cid, {"fields": "status_code,status"})
+        if s.get("status_code") == "FINISHED":
+            break
+        if s.get("status_code") in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram processing failed: {s}")
+        time.sleep(10)
+    else:
+        raise RuntimeError("Instagram processing timed out")
+    if on_finished:
+        on_finished()
+    p = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media_publish", {"creation_id": cid})
+    mid = p["id"]
+    try:
+        link = graph(cfg, "GET", mid, {"fields": "permalink"}).get("permalink")
+    except Exception:
+        link = None
+    return mid, link
+
+
+def publish_resumable(cfg, meta):
+    c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
+        "media_type": "REELS", "upload_type": "resumable", "caption": meta["caption"],
+        "thumb_offset": meta["cover_ms"], "share_to_feed": "true" if cfg["SHARE_TO_FEED"] == "1" else "false"})
+    cid = c["id"]
+    uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{cfg['GRAPH_VERSION']}/{cid}"
+    size = os.path.getsize(meta["reel"])
+    with open(meta["reel"], "rb") as f:
+        req = urllib.request.Request(uri, data=f.read(), method="POST", headers={
+            "Authorization": f"OAuth {cfg['IG_ACCESS_TOKEN']}", "offset": "0", "file_size": str(size)})
+    try:
+        with urllib.request.urlopen(req, context=SSL_CTX, timeout=600) as r:
+            up = json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"upload failed {e.code}: {e.read().decode(errors='ignore')[:400]}")
+    if up and up.get("success") is False:
+        raise RuntimeError(f"upload rejected: {up}")
+    return wait_and_publish(cfg, cid)
+
+
+class _Tunnel:
+    """Serve one folder on a temporary public HTTPS link (Cloudflare quick tunnel,
+    no account needed). Only lives for the few minutes Instagram needs to fetch."""
+
+    def __init__(self, folder):
+        import http.server, threading, functools, socket
+        exe = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
+        if not os.path.exists(exe):
+            raise RuntimeError("cloudflared not installed. Run: brew install cloudflared")
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            """Static files with HTTP Range support (Instagram downloads in chunks)."""
+            def log_message(self, *a):
+                pass
+
+            def handle(self):
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+            def send_head(self):
+                rng = self.headers.get("Range")
+                path = self.translate_path(self.path)
+                if not rng or not os.path.isfile(path):
+                    return super().send_head()
+                m = re.match(r"bytes=(\d*)-(\d*)", rng)
+                size = os.path.getsize(path)
+                if not m:
+                    return super().send_head()
+                start = int(m[1]) if m[1] else max(0, size - int(m[2] or 0))
+                end = int(m[2]) if (m[1] and m[2]) else size - 1
+                end = min(end, size - 1)
+                if start > end:
+                    self.send_error(416); return None
+                f = open(path, "rb"); f.seek(start)
+                self.send_response(206)
+                self.send_header("Content-Type", self.guess_type(path))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.end_headers()
+                self._remaining = end - start + 1
+                return f
+
+            def copyfile(self, src, dst):
+                n = getattr(self, "_remaining", None)
+                if n is None:
+                    return super().copyfile(src, dst)
+                while n > 0:
+                    b = src.read(min(65536, n))
+                    if not b:
+                        break
+                    dst.write(b); n -= len(b)
+        handler = functools.partial(Quiet, directory=folder)
+        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        self.url, t0 = None, time.time()
+        while time.time() - t0 < 60 and not self.url:
+            line = self.proc.stderr.readline()
+            m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
+            if m:
+                self.url = m.group(0)
+        if not self.url:
+            self.close(); raise RuntimeError("could not start temporary link (cloudflared)")
+        # wait until cloudflared reports the tunnel is connected (don't DNS-probe the
+        # new hostname locally: an early miss gets cached by macOS for minutes)
+        t0, ready = time.time(), False
+        while time.time() - t0 < 90:
+            line = self.proc.stderr.readline()
+            if not line and self.proc.poll() is not None:
+                break
+            if "Registered tunnel connection" in line or "Connection registered" in line:
+                ready = True
+                break
+        threading.Thread(target=lambda: [None for _ in self.proc.stderr], daemon=True).start()
+        if not ready:
+            self.close(); raise RuntimeError("temporary link did not connect (cloudflared)")
+        time.sleep(8)  # let the public hostname propagate before Instagram fetches
+
+    def close(self):
+        try:
+            self.proc.terminate()
+        except Exception:
+            pass
+        try:
+            self.httpd.shutdown()
+        except Exception:
+            pass
+
+
+def publish_via_tunnel(cfg, meta):
+    last = None
+    for attempt in range(3):
+        try:
+            return _publish_via_tunnel_once(cfg, meta)
+        except RuntimeError as e:
+            last = e
+            msg = str(e)
+            # token/permission/blocked errors: retrying makes things worse
+            if any(f'"code":{c},' in msg or f'"code":{c}}}' in msg for c in (190, 10, 200, 4, 17, 32, 368)) \
+                    or "OAuthException" in msg or "blocked" in msg.lower():
+                raise
+            if attempt == 2:
+                break
+            print(f"   attempt {attempt + 1} failed ({e}); retrying in 2 min...")
+            time.sleep(120)
+    raise last
+
+
+def _publish_via_tunnel_once(cfg, meta):
+    folder = os.path.dirname(meta["reel"])
+    tun = _Tunnel(folder)
+    try:
+        c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
+            "media_type": "REELS", "video_url": f"{tun.url}/reel.mp4", "cover_url": f"{tun.url}/cover.jpg",
+            "caption": meta["caption"], "share_to_feed": "true" if cfg["SHARE_TO_FEED"] == "1" else "false"})
+        return wait_and_publish(cfg, c["id"], on_finished=tun.close)
+    finally:
+        tun.close()
+
+
+# ---------------------------------------------------------------- commands
+def cmd_post_next(cfg, d):
+    lock = os.path.join(d["work"], ".lock")
+    if os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 3600:
+        log(d, "Another post is in progress; skipping."); return
+    open(lock, "w").close()
+    try:
+        if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
+            sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
+        if os.path.exists(os.path.join(d["work"], ".paused")):
+            log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+        limit = int(cfg["POSTS_PER_DAY"])
+        if posted_today(d) >= limit:
+            log(d, f"Daily limit of {limit} reached; nothing posted."); return
+        q = queue(cfg, d)
+        if not q:
+            log(d, "Queue empty: no rally clips in inprogress."); return
+        clip = q[0]
+        log(d, f"Posting {os.path.basename(clip)}")
+        meta = build(cfg, d, clip)
+        if cfg["STORY_BEFORE_REEL"] == "1" and not meta.get("story_ids"):
+            try:
+                post_stories(cfg, d, clip, meta)            # remembered: no double Stories on retry
+                log(d, f"   Reel in {cfg['STORY_LEAD_MINUTES']} min")
+                time.sleep(float(cfg["STORY_LEAD_MINUTES"]) * 60)
+            except Exception as e:
+                if "OAuthException" in str(e) or "blocked" in str(e).lower():
+                    raise
+                log(d, f"   Story failed ({e}); posting the Reel anyway")
+        # the clip stays in inprogress until the Reel itself is published
+        mid, link = publish(cfg, meta)
+        base = os.path.splitext(os.path.basename(clip))[0]
+        shutil.move(clip, os.path.join(d["posted"], os.path.basename(clip)))
+        shutil.copy(meta["cover"], os.path.join(d["posted"], base + "_cover.jpg"))
+        rec = {k: meta[k] for k in ("clip", "title", "caption", "ai_art", "duration")}
+        rec["story_id"] = meta.get("story_id")
+        rec.update(media_id=mid, permalink=link, posted_at=dt.datetime.now().isoformat(timespec="seconds"))
+        json.dump(rec, open(os.path.join(d["posted"], base + ".json"), "w"), indent=2)
+        shutil.rmtree(os.path.join(d["work"], base), ignore_errors=True)
+        log(d, f"   Posted: {link or mid}  -> moved to posted/")
+    except SystemExit:
+        raise
+    except Exception as e:
+        log(d, f"   FAILED: {e}")
+        if "OAuthException" in str(e) or "blocked" in str(e).lower():
+            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+            log(d, "   Posting PAUSED (Meta blocked/denied access). Fix it, then delete "
+                   f"{os.path.join(d['work'], '.paused')} to resume.")
+        sys.exit(1)
+    finally:
+        os.path.exists(lock) and os.remove(lock)
+
+
+def cmd_preview(cfg, d, n):
+    q = queue(cfg, d)[:n]
+    if not q:
+        print("No rally clips in inprogress."); return
+    for clip in q:
+        print(f"Building {os.path.basename(clip)} ...")
+        m = build(cfg, d, clip, force=True)
+        print(f"   title:   {m['title']}   style: {m['style']}")
+        print(f"   caption: {m['caption'].splitlines()[0]}")
+        print(f"   reel:    {m['reel']}  ({m['duration']}s, {m['size_mb']} MB)")
+        print(f"   cover:   {m['cover']}")
+
+
+def cmd_status(cfg, d):
+    q = queue(cfg, d)
+    print(f"Queue: {len(q)} clip(s) in {d['inprogress']}")
+    for p in q[:10]:
+        print("   ", os.path.basename(p))
+    print(f"Posted today: {posted_today(d)} / {cfg['POSTS_PER_DAY']}")
+    print(f"Post times: {cfg['POST_TIMES']}")
+    print(f"Cover art: {'Gemini AI' if cfg['GEMINI_API_KEY'] else 'local styles (no AI service)'};  "
+          f"Instagram: {'set' if cfg['IG_ACCESS_TOKEN'] and cfg['IG_USER_ID'] else 'MISSING'}")
+
+
+PLIST = os.path.expanduser("~/Library/LaunchAgents/com.volley.igreels.plist")
+
+
+def cmd_install(cfg, d):
+    times = [t.strip() for t in cfg["POST_TIMES"].split(",") if t.strip()]
+    intervals = "".join(
+        f"<dict><key>Hour</key><integer>{int(t.split(':')[0])}</integer>"
+        f"<key>Minute</key><integer>{int(t.split(':')[1])}</integer></dict>" for t in times)
+    path_env = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+    plist = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>com.volley.igreels</string>
+<key>ProgramArguments</key><array>
+<string>{sys.executable}</string><string>{os.path.abspath(__file__)}</string><string>post-next</string>
+</array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>{path_env}</string></dict>
+<key>StartCalendarInterval</key><array>{intervals}</array>
+<key>StandardOutPath</key><string>{os.path.join(cfg['OUTPUTS_DIR'], 'logs', 'instagram_launchd.log')}</string>
+<key>StandardErrorPath</key><string>{os.path.join(cfg['OUTPUTS_DIR'], 'logs', 'instagram_launchd.log')}</string>
+</dict></plist>
+"""
+    os.makedirs(os.path.dirname(PLIST), exist_ok=True)
+    open(PLIST, "w").write(plist)
+    subprocess.run(["launchctl", "unload", PLIST], stderr=subprocess.DEVNULL)
+    subprocess.run(["launchctl", "load", PLIST], check=True)
+    print(f"Scheduled: posts at {', '.join(times)} every day (Mac must be awake).")
+
+
+def cmd_remove():
+    subprocess.run(["launchctl", "unload", PLIST], stderr=subprocess.DEVNULL)
+    if os.path.exists(PLIST):
+        os.remove(PLIST)
+    print("Schedule removed.")
+
+
+def post_stories(cfg, d, clip, meta, again=False):
+    """Post one Story per highlight; remembers which ones are already up."""
+    meta_path = os.path.join(os.path.dirname(meta["reel"]), "meta.json")
+    peaks = story_moments(cfg, clip, meta)
+    done = {} if again else dict(meta.get("story_ids") or {})
+    log(d, f"   {len(peaks)} highlight(s) at " + ", ".join(f"{t:.1f}s" for t in peaks))
+    for i, t in enumerate(peaks):
+        if str(i) in done:
+            continue
+        sid, _ = publish_story(cfg, build_story(cfg, d, clip, meta, t, i))
+        done[str(i)] = sid
+        meta["story_ids"] = done; meta["story_id"] = sid
+        json.dump(meta, open(meta_path, "w"), indent=2)
+        log(d, f"   Story {i + 1}/{len(peaks)} posted ({sid})")
+        if i < len(peaks) - 1:
+            time.sleep(30)
+    return done
+
+
+CAROUSEL_CAPTIONS = [
+    "Best shots from this week's games. Which one is your favorite? Swipe through.",
+    "Top plays, one photo each. Full rallies coming up on the page.",
+    "Dives, spikes and saves. Swipe for every one.",
+    "The moments that made the night. Tag who you see.",
+    "Every rally, one big moment. Reels for each are on the way.",
+]
+FUNNY = {
+    "dive": ["Sand in places sand should never be", "Floor's lava? Not today.", "Gravity: 1. Ego: 0. Ball: saved.",
+             "Superman called. He wants his move back.", "That's not a dive, that's a lifestyle",
+             "Ball was going down. So was he.", "Face first, questions later", "Free exfoliation with every dig"],
+    "hit": ["Somebody call the ball's family", "Arm on airplane mode", "That ball owed him money",
+            "Physics left the chat", "Block me? In this economy?", "Reach for the sky (and the ball)",
+            "Vertical: yes. Landing: we'll see.", "Hands up if you're about to get spiked"],
+}
+CAROUSEL_TAGS = "#volleyball #beachvolleyball #volleyballlife #sandvolleyball #volleyballplayer"
+
+
+# ------------------------------------------------ real action finder (body pose)
+_POSE = None
+
+
+def pose_model():
+    """Free local body-pose model (Ultralytics YOLO11). Install once: pip3 install ultralytics"""
+    global _POSE
+    if _POSE is None:
+        try:
+            from ultralytics import YOLO
+        except ImportError:
+            return None
+        cwd = os.getcwd()
+        os.chdir(HERE)                       # model file (~19 MB) downloads next to the script once
+        try:
+            _POSE = YOLO("yolo11s-pose.pt")
+        finally:
+            os.chdir(cwd)
+    return _POSE
+
+
+def _person_scores(r, H):
+    """Score each player: arms high above shoulders (spike/block/hit) or body laid out (dive)."""
+    import numpy as np
+    out = []
+    if r.keypoints is None or r.boxes is None:
+        return out
+    for k, b in zip(r.keypoints.data.cpu().numpy(), r.boxes.xyxy.cpu().numpy()):
+        c, x, y = k[:, 2], k[:, 0], k[:, 1]
+        if min(c[5], c[6], c[11], c[12]) < 0.4:
+            continue
+        sh = np.array([(x[5] + x[6]) / 2, (y[5] + y[6]) / 2])
+        hp = np.array([(x[11] + x[12]) / 2, (y[11] + y[12]) / 2])
+        torso = float(np.linalg.norm(sh - hp)) + 1e-6
+        wr = [y[i] for i in (9, 10) if c[i] > 0.4]
+        arm = max(0.0, (sh[1] - min(wr)) / torso) if wr else 0.0
+        ang = float(np.degrees(np.arctan2(abs(sh[0] - hp[0]), abs(hp[1] - sh[1]) + 1e-6)))
+        an = [y[i] for i in (15, 16) if c[i] > 0.4]
+        hip_to_feet = (max(an) - hp[1]) / torso if an else 2.0
+        dive = ang > 50 and hip_to_feet < 0.8          # laid out low, not just bending over
+        size = float(np.sqrt(min(1.0, (b[3] - b[1]) / (0.45 * H))))
+        s = (min(arm, 2.2) if arm >= 0.8 else 0.0) + (2.5 if dive else 0.0)
+        if s > 0:
+            out.append((float(s * size), "dive" if dive else "hit", [float(v) for v in b]))
+    return out
+
+
+def pose_moments(cfg, d, clip):
+    """All strong action moments in a clip: [{t, score, kind, box(0..1)}], best first. Cached."""
+    cache_p = os.path.join(d["work"], "pose_cache.json")
+    try:
+        cache = json.load(open(cache_p))
+    except Exception:
+        cache = {}
+    key = f"{os.path.basename(clip)}:{os.path.getsize(clip)}"
+    if key in cache:
+        return cache[key]
+    m = pose_model()
+    if m is None:
+        return None
+    import numpy as np
+    dur = probe(cfg, clip)[0]
+    W, H, fps = 1280, 720, 5
+    pr = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-i", clip, "-an", "-vf",
+                           f"fps={fps},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                          stdout=subprocess.PIPE)
+    found, i = [], 0
+    while True:
+        buf = pr.stdout.read(W * H * 3)
+        if len(buf) < W * H * 3:
+            break
+        t = i / fps; i += 1
+        if t < 1.5 or t > dur - 2.0:                   # skip walk-up and after the point ends
+            continue
+        r = m(np.frombuffer(buf, np.uint8).reshape(H, W, 3), verbose=False, imgsz=1280)[0]
+        for sc, kind, b in _person_scores(r, H):
+            if t < 3.5:
+                sc *= 0.6                              # the serve: fine, but less exciting
+            found.append({"t": round(t, 2), "score": round(float(sc), 3), "kind": kind,
+                          "box": [b[0] / W, b[1] / H, b[2] / W, b[3] / H]})
+    pr.wait()
+    found.sort(key=lambda z: -z["score"])
+    best = []                                          # one per moment (>= 3 s apart)
+    for f in found:
+        if all(abs(f["t"] - g["t"]) >= 3 for g in best):
+            best.append(f)
+    cache[key] = best[:5]
+    json.dump(cache, open(cache_p, "w"))
+    return cache[key]
+
+
+def _sharpest_time(cfg, clip, t, box, w, h):
+    """Pick the least motion-blurred frame (+-0.3 s) on the player."""
+    import numpy as np
+    x0, y0 = int(box[0] * w), int(box[1] * h)
+    bw, bh = max(16, int((box[2] - box[0]) * w)) // 2 * 2, max(16, int((box[3] - box[1]) * h)) // 2 * 2
+    st = max(0.0, t - 0.3)
+    pr = subprocess.run([cfg["FFMPEG"], "-v", "error", "-ss", f"{st:.2f}", "-t", "0.6", "-i", clip,
+                         "-vf", f"crop={bw}:{bh}:{x0}:{y0},format=gray", "-f", "rawvideo", "-"],
+                        capture_output=True).stdout
+    n = len(pr) // (bw * bh)
+    if n == 0:
+        return t
+    best, bi = -1, 0
+    for k in range(n):
+        f = np.frombuffer(pr[k * bw * bh:(k + 1) * bw * bh], np.uint8).reshape(bh, bw).astype(np.float32)
+        lap = f[1:-1, 1:-1] * 4 - f[:-2, 1:-1] - f[2:, 1:-1] - f[1:-1, :-2] - f[1:-1, 2:]
+        v = lap.var()
+        if v > best:
+            best, bi = v, k
+    return st + bi / 30.0
+
+
+def still_frame(cfg, clip, t):
+    """Full-resolution still exactly as the video shows it (original colors, brightness)."""
+    from PIL import Image
+    dur, W, H = probe(cfg, clip)
+    # exactly the frame as the video shows it: original colors and brightness, no processing
+    raw = subprocess.run([cfg["FFMPEG"], "-v", "error", "-ss", f"{t:.3f}", "-i", clip, "-frames:v", "1",
+                          "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True).stdout
+    img = Image.frombytes("RGB", (W, H), raw[: W * H * 3])
+    g = float(cfg.get("PHOTO_GAMMA", "1.25"))          # >1 = less bright (iPhone HDR stills look washed/bright)
+    if g != 1.0:
+        lut = [min(255, int(255 * ((i / 255) ** g) + 0.5)) for i in range(256)]
+        img = img.point(lut * 3)
+    return img
+
+
+def _font(size):
+    from PIL import ImageFont
+    for p in ("/System/Library/Fonts/Supplemental/Arial Black.ttf",
+              "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+              "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+              "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf"):
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def _text_png(text, size, color, maxw):
+    """Bold outlined text with soft shadow, wrapped to maxw (PIL, no ffmpeg drawtext needed)."""
+    from PIL import Image, ImageDraw, ImageFilter
+    words = text.split()
+    while True:
+        f = _font(size); sw = max(3, size // 12)
+        dr = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+        lines, cur = [], ""
+        for w_ in words:
+            test = (cur + " " + w_).strip()
+            if dr.textbbox((0, 0), test, font=f, stroke_width=sw)[2] <= maxw or not cur:
+                cur = test
+            else:
+                lines.append(cur); cur = w_
+        lines.append(cur)
+        if len(lines) <= 2 or size < 36:
+            break
+        size -= 4
+    boxes = [dr.textbbox((0, 0), l, font=f, stroke_width=sw) for l in lines]
+    pad, lh = size // 3, int(size * 1.15)
+    W = max(b[2] - b[0] for b in boxes) + 2 * pad; H = lh * len(lines) + 2 * pad
+    sh = Image.new("RGBA", (W, H), (0, 0, 0, 0)); im = sh.copy()
+    for i, (l, b) in enumerate(zip(lines, boxes)):
+        x = (W - (b[2] - b[0])) // 2 - b[0]; y = pad + i * lh - b[1]
+        ImageDraw.Draw(sh).text((x + 4, y + 6), l, font=f, fill=(0, 0, 0, 210), stroke_width=sw, stroke_fill=(0, 0, 0, 210))
+        ImageDraw.Draw(im).text((x, y), l, font=f, fill=color, stroke_width=sw, stroke_fill=(0, 0, 0, 255))
+    sh = sh.filter(ImageFilter.GaussianBlur(size // 10)); sh.alpha_composite(im)
+    return sh
+
+
+def carousel_photo(cfg, clip, out, moment, num=None, cover=False):
+    """Sharp 4:5 (1080x1350) photo framed on the player making the play."""
+    from PIL import Image
+    dur, w, h = probe(cfg, clip)
+    box = moment["box"]
+    t = _sharpest_time(cfg, clip, moment["t"], box, w, h)
+    img = still_frame(cfg, clip, t)
+    pcx, pcy = (box[0] + box[2]) / 2 * w, (box[1] + box[3]) / 2 * h
+    ph = (box[3] - box[1]) * h
+    ch = int(min(h, max(0.62 * h, 3.0 * ph)))          # never zoom more than ~1.6x (stays sharp)
+    cw = int(ch * 4 / 5)
+    x = int(min(max(pcx - cw / 2, 0), w - cw)); y = int(min(max(pcy - ch * 0.5, 0), h - ch))
+    img = img.crop((x, y, x + cw, y + ch)).resize((1080, 1350), Image.LANCZOS)
+    over = []
+    if cover:
+        over = [(os.path.join(TITLE_DIR, f"car_title_{random.randrange(3)}.png"), "top"),
+                (os.path.join(TITLE_DIR, "car_swipe.png"), "bottom")]
+    img = img.convert("RGBA")
+    line = moment.get("joke")
+    if line:
+        txt = _text_png(line, 64 if not cover else 54, (255, 255, 255, 255), 980)
+        y_pos = 1350 - txt.height - (140 if cover else 50)
+        img.alpha_composite(txt, ((1080 - txt.width) // 2, y_pos))
+    for p, where in over:
+        if not os.path.exists(p):
+            continue
+        o = Image.open(p).convert("RGBA")
+        pos = {"top": ((1080 - o.width) // 2, 50), "bottom": ((1080 - o.width) // 2, 1350 - o.height - 40),
+               "corner": (24, 24)}[where]
+        img.alpha_composite(o, pos)
+    img.convert("RGB").save(out, quality=95, subsampling=0)
+    return t
+
+
+def build_carousel(cfg, d):
+    if pose_model() is None:
+        sys.exit("The photo post needs the free pose detector (finds spikes, blocks and dives).\n"
+                 "Install it once:  python3 -m pip install ultralytics")
+    hist_path = os.path.join(d["work"], "history.json")
+    try:
+        hist = json.load(open(hist_path))
+    except Exception:
+        hist = {}
+    used = set(hist.get("carousel_clips", []))
+    n = max(2, min(10, int(cfg["CAROUSEL_SIZE"])))
+    look = int(cfg.get("CAROUSEL_LOOKAHEAD", "25"))
+    min_score = float(cfg.get("CAROUSEL_MIN_SCORE", "1.0"))
+    clips = [c for c in queue(cfg, d) if "highlight_reel" not in c
+             and os.path.basename(c) not in used][:look]
+    ranked = []
+    for c in clips:
+        print(f"   checking {os.path.basename(c)} ...", flush=True)
+        ms = pose_moments(cfg, d, c) or []
+        if ms and ms[0]["score"] >= min_score:
+            ranked.append((ms[0]["score"], c, ms[0]))
+            print(f"      {ms[0]['kind']} at {ms[0]['t']:.1f}s  (score {ms[0]['score']:.2f})")
+        else:
+            print("      no strong play, skipped")
+    ranked.sort(key=lambda z: -z[0])
+    ranked = ranked[:n]
+    if len(ranked) < 2:
+        return None
+    wd = os.path.join(d["work"], "_carousel")
+    shutil.rmtree(wd, ignore_errors=True); os.makedirs(wd)
+    photos = []
+    jokes_used = set()
+    for i, (sc, c, mo) in enumerate(ranked):           # best play first
+        pool = [j for j in FUNNY.get(mo["kind"], FUNNY["hit"]) if j not in jokes_used] or FUNNY["hit"]
+        mo = dict(mo, joke=random.choice(pool)); jokes_used.add(mo["joke"])
+        out = os.path.join(wd, f"photo_{i + 1:02d}.jpg")
+        t = carousel_photo(cfg, c, out, mo, num=i + 1, cover=(i == 0))
+        photos.append({"clip": os.path.basename(c), "t": round(t, 2), "kind": mo["kind"], "joke": mo["joke"],
+                       "score": sc, "file": out})
+    caption = f"{pick_fresh(d, 'carousel_caption', CAROUSEL_CAPTIONS)}\n\n{CAROUSEL_TAGS}"
+    meta = {"photos": photos, "caption": caption}
+    json.dump(meta, open(os.path.join(wd, "meta.json"), "w"), indent=2)
+    return meta
+
+
+def _wait_ready(cfg, cid):
+    for _ in range(60):
+        s = graph(cfg, "GET", cid, {"fields": "status_code"})
+        if s.get("status_code") == "FINISHED":
+            return
+        if s.get("status_code") in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram processing failed: {s}")
+        time.sleep(5)
+    raise RuntimeError("Instagram processing timed out")
+
+
+def cmd_preview_carousel(cfg, d):
+    meta = build_carousel(cfg, d)
+    if not meta:
+        print("Need at least 2 new clips in inprogress for a photo post."); return
+    print("Delete any photo you don't like from that folder; post-carousel posts what is left.")
+    print(f"\n{len(meta['photos'])} photos in {os.path.join(d['work'], '_carousel')}")
+    print(f"caption: {meta['caption']}")
+
+
+def cmd_post_carousel(cfg, d):
+    if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
+        sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
+    if os.path.exists(os.path.join(d["work"], ".paused")):
+        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    wd = os.path.join(d["work"], "_carousel")
+    mp = os.path.join(wd, "meta.json")
+    meta = json.load(open(mp)) if os.path.exists(mp) else build_carousel(cfg, d)
+    if not meta:
+        log(d, "Need at least 2 new clips in inprogress for a photo post."); return
+    log(d, f"Posting photo carousel ({len(meta['photos'])} photos)")
+    try:
+        if "graph.instagram.com" not in cfg["GRAPH_HOST"]:
+            raise RuntimeError("photo posts need the temporary link (GRAPH_HOST=https://graph.instagram.com)")
+        tun = _Tunnel(wd)
+        try:
+            kids = []
+            meta["photos"] = [p for p in meta["photos"] if os.path.exists(p["file"])]
+            if len(meta["photos"]) < 2:
+                raise RuntimeError("need at least 2 photos in the _carousel folder")
+            for p in meta["photos"]:
+                c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
+                    "image_url": f"{tun.url}/{os.path.basename(p['file'])}", "is_carousel_item": "true"})
+                _wait_ready(cfg, c["id"]); kids.append(c["id"])
+            c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
+                "media_type": "CAROUSEL", "children": ",".join(kids), "caption": meta["caption"]})
+            mid, link = wait_and_publish(cfg, c["id"], on_finished=tun.close)
+        finally:
+            tun.close()
+    except Exception as e:
+        log(d, f"   FAILED: {e}")
+        if "OAuthException" in str(e) or "blocked" in str(e).lower():
+            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+        sys.exit(1)
+    hist_path = os.path.join(d["work"], "history.json")
+    try:
+        hist = json.load(open(hist_path))
+    except Exception:
+        hist = {}
+    hist["carousel_clips"] = (hist.get("carousel_clips", []) + [p["clip"] for p in meta["photos"]])[-500:]
+    json.dump(hist, open(hist_path, "w"))
+    keep = os.path.join(d["posted"], "carousels", dt.datetime.now().strftime("%Y-%m-%d_%H%M"))
+    shutil.copytree(wd, keep)
+    shutil.rmtree(wd, ignore_errors=True)
+    log(d, f"   Posted: {link or mid}  (photos saved in {keep}; clips stay in inprogress)")
+
+
+ANIM_CAPTIONS = [
+    "When the new guy says he 'played a little in high school'",
+    "Our league's newest recruit. Tryouts went well.",
+    "Sand, lights and zero fear. Welcome to beach night.",
+    "He doesn't know the rules. He knows the dive.",
+    "POV: you finally commit to the dig",
+]
+ANIM_TAGS = "#volleyball #beachvolleyball #funnyanimals #aivideo #volleyballlife"
+
+
+def cmd_post_animated(cfg, d):
+    """Post the next AI-animated video from outputs/animated/inprogress as a Reel.
+    Optional caption: a .txt file with the same name. Moves to animated/posted only after it's live."""
+    base = os.path.join(cfg["OUTPUTS_DIR"], "animated")
+    inp, done = os.path.join(base, "inprogress"), os.path.join(base, "posted")
+    os.makedirs(inp, exist_ok=True); os.makedirs(done, exist_ok=True)
+    if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
+        sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
+    if os.path.exists(os.path.join(d["work"], ".paused")):
+        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    vids = sorted((os.path.join(inp, n) for n in os.listdir(inp)
+                   if n.lower().endswith((".mp4", ".mov")) and not n.startswith(".")), key=os.path.getmtime)
+    if not vids:
+        log(d, f"No animated videos in {inp}"); return
+    clip = vids[0]
+    name = os.path.splitext(os.path.basename(clip))[0]
+    txt = os.path.join(inp, name + ".txt")
+    line = open(txt).read().strip() if os.path.exists(txt) else pick_fresh(d, "anim_caption", ANIM_CAPTIONS)
+    caption = f"{line}\n\nAI animation \u2022 {ANIM_TAGS}"
+    wd = os.path.join(d["work"], "anim_" + name)
+    os.makedirs(wd, exist_ok=True)
+    reel = os.path.join(wd, "reel.mp4")
+    if not os.path.exists(reel):
+        try:
+            os.link(clip, reel)
+        except OSError:
+            shutil.copy(clip, reel)
+    dur = probe(cfg, clip)[0]
+    cover = os.path.join(wd, "cover.jpg")              # original frame from the middle, untouched
+    ff(cfg, "-ss", f"{dur * 0.5:.2f}", "-i", clip, "-frames:v", "1", "-q:v", "2", cover)
+    meta = {"clip": os.path.basename(clip), "reel": reel, "cover": cover, "caption": caption,
+            "title": "", "ai_art": "", "duration": round(dur, 1), "cover_ms": int(dur * 500)}
+    log(d, f"Posting animated Reel {os.path.basename(clip)}")
+    try:
+        mid, link = publish(cfg, meta)
+    except Exception as e:
+        log(d, f"   FAILED: {e}")
+        if "OAuthException" in str(e) or "blocked" in str(e).lower():
+            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+        sys.exit(1)
+    shutil.move(clip, os.path.join(done, os.path.basename(clip)))
+    if os.path.exists(txt):
+        shutil.move(txt, os.path.join(done, os.path.basename(txt)))
+    json.dump({"clip": meta["clip"], "caption": caption, "media_id": mid, "permalink": link,
+               "posted_at": dt.datetime.now().isoformat(timespec="seconds")},
+              open(os.path.join(done, name + ".json"), "w"), indent=2)
+    shutil.rmtree(wd, ignore_errors=True)
+    log(d, f"   Posted: {link or mid}  -> moved to animated/posted/")
+
+
+def cmd_post_status(cfg, d):
+    """Post only the teaser Story for the next queued clip. Nothing is moved."""
+    if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
+        sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
+    if os.path.exists(os.path.join(d["work"], ".paused")):
+        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    q = queue(cfg, d)
+    if not q:
+        log(d, "Queue empty: no rally clips in inprogress."); return
+    clip = q[0]
+    meta = build(cfg, d, clip)
+    again = "--again" in sys.argv
+    peaks = story_moments(cfg, clip, meta)
+    if not again and len(meta.get("story_ids") or {}) >= len(peaks):
+        log(d, f"Stories for {os.path.basename(clip)} already posted. "
+               "Run post-next for the Reel, or add --again to post them again."); return
+    log(d, f"Posting highlight Stories for {os.path.basename(clip)}")
+    try:
+        post_stories(cfg, d, clip, meta, again)
+    except Exception as e:
+        log(d, f"   Story FAILED: {e}")
+        if "OAuthException" in str(e) or "blocked" in str(e).lower():
+            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+        sys.exit(1)
+    log(d, "   Done. Clip stays in inprogress; run post-next to post the Reel.")
+
+
+def main():
+    ensure_titles()
+    cfg = load_config()
+    d = dirs(cfg)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd == "post-animated":
+        cmd_post_animated(cfg, d)
+    elif cmd == "preview-carousel":
+        cmd_preview_carousel(cfg, d)
+    elif cmd == "post-carousel":
+        cmd_post_carousel(cfg, d)
+    elif cmd == "post-status":
+        cmd_post_status(cfg, d)
+    elif cmd == "post-next":
+        cmd_post_next(cfg, d)
+    elif cmd == "preview":
+        cmd_preview(cfg, d, int(sys.argv[2]) if len(sys.argv) > 2 else 1)
+    elif cmd == "status":
+        cmd_status(cfg, d)
+    elif cmd == "install-schedule":
+        cmd_install(cfg, d)
+    elif cmd == "remove-schedule":
+        cmd_remove()
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main()
