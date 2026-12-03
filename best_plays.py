@@ -210,7 +210,7 @@ def cut(cfg, s, video, play, out):
     if play["kind"] == "dig":
         pre, post = pre - 0.5, post + 0.5                  # show where the hard ball came from... and the save
     st = max(0.0, play["t"] - pre)
-    ig.ff(cfg, "-ss", f"{st:.2f}", "-i", video, "-t", f"{pre + post:.2f}", "-map", "0:v:0", "-map", "0:a?",
+    ig.ff(cfg, "-ss", f"{st:.2f}", "-i", video, "-t", f"{pre + post:.2f}", "-map", "0:v:0", "-map", "0:a:0?",
           "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", *color_tags(cfg, video),
           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out)
     ig.ff(cfg, "-ss", f"{min(play['t'] - st, pre):.2f}", "-i", out, "-frames:v", "1", "-vf", "scale=640:-2",

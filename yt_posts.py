@@ -319,7 +319,7 @@ def make_vertical(cfg, clip, out):
           "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=28,"
           "eq=brightness=-0.12[bg];[b]scale=1080:-2:flags=lanczos[fg];"
           "[bg][fg]overlay=0:(H-h)/2,format=yuv420p[v]")
-    ig.ff(cfg, "-i", clip, "-filter_complex", fc, "-map", "[v]", "-map", "0:a?",
+    ig.ff(cfg, "-i", clip, "-filter_complex", fc, "-map", "[v]", "-map", "0:a:0?",
           "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
           *color_tags(cfg, clip), "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out)
     return out

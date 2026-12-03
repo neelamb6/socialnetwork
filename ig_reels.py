@@ -626,7 +626,7 @@ def build_cover_only(cfg, d, clip, wd, meta_path, art, title, style, ai_ok, capt
     if cfg["HDR_TO_SDR"] == "1" and is_hlg(cfg, clip):
         # Optional: relabel iPhone HDR (HLG) as standard video. Keep every pixel as recorded
         # (no color math, same size/fps), relabel as standard video, high quality.
-        ff(cfg, "-i", clip, "-map", "0:v:0", "-map", "0:a?",
+        ff(cfg, "-i", clip, "-map", "0:v:0", "-map", "0:a:0?",
            "-vf", "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
            "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p",
            "-profile:v", "high", "-color_primaries", "bt709", "-color_trc", "bt709",
@@ -731,7 +731,7 @@ def build_story(cfg, d, clip, meta, t_best=None, idx=0):
                "[v2][u]overlay=x=(W-w)/2:y=H-430:shortest=1,format=yuv420p[v]")
     else:
         fc += ";[v1]format=yuv420p[v]"
-    ff(cfg, *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "0:a?", "-t", f"{L:.2f}",
+    ff(cfg, *inputs, "-filter_complex", fc, "-map", "[v]", "-map", "0:a:0?", "-t", f"{L:.2f}",
        "-c:v", "libx264", "-preset", "slow", "-crf", "20", "-maxrate", "6M", "-bufsize", "12M",
        "-pix_fmt", "yuv420p", "-r", "30", *tags, "-c:a", "aac", "-b:a", "128k", "-ar", "48000",
        "-movflags", "+faststart", out)
