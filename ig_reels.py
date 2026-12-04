@@ -9,7 +9,7 @@ For each clip in outputs/inprogress (oldest first):
   2. ffmpeg builds a short animated intro (slow zoom + title fade) from that
      artwork and joins it to the front of the clip. A frame of the intro is
      used as the Reel cover, so every Reel gets a new AI cover.
-  3. A caption is picked from a built-in list (no repeats in recent posts),
+  3. Title, subtitle and caption come from big built-in lists (none repeats until all are used),
      with the rally length filled in. Gemini is used only if a key is set.
   4. The video is uploaded directly to Instagram (resumable upload, no public
      hosting needed) and published.
@@ -114,25 +114,87 @@ CAPTIONS = [
     "{s} seconds of pure hustle. Who won this one?",
     "This rally refused to end.",
     "Nobody let this ball drop.",
-    "Night volleyball hits different.",
     "Watch till the end, this one is worth it.",
     "Dig, set, repeat. {s} seconds of it.",
     "When both sides refuse to give up a point.",
     "Long rally, tired legs, zero regrets.",
     "That moment the whole court holds its breath.",
     "{s} seconds and nobody quit. Respect.",
-    "Sand, lights, and a rally that would not stop.",
-    "Point of the night? You decide.",
+    "Point of the day? You decide.",
     "Pure effort on both sides of the net.",
     "Keep it up, keep it up, keep it up...",
-    "This is why we play under the lights.",
     "How many touches can you count?",
-    "Endless rally energy.",
     "One point. {s} seconds. All heart.",
+    "Somebody check on their legs after this one.",
+    "The ball just would not hit the sand.",
+    "Rate this rally out of 10.",
+    "Tag the teammate who never gives up.",
+    "Back and forth, back and forth... then this.",
+    "Sand in the shoes, fire in the heart.",
+    "Defense wins rallies. This is proof.",
+    "Every dig counted on this one.",
+    "{s} seconds. Count the saves.",
+    "This is what rec volleyball is all about.",
+    "Both teams wanted this point bad.",
+    "Hustle on every touch.",
+    "Who had the best touch here?",
+    "Turn the sound on for this one.",
+    "Just one more touch... and another... and another.",
+    "That rally deserved a timeout after.",
+    "No easy points today.",
+    "Pancake? Dig? Whatever it takes.",
+    "The longest {s} seconds of their lives.",
+    "Somebody had to win it eventually.",
+    "Volleyball chess, beach edition.",
+    "When the whole team is locked in.",
+    "Drop your score for this rally in the comments.",
+    "Ball up, heads up, never quit.",
+    "We came to play, not to rest.",
+    "This is why we keep coming back to the sand.",
+]
+CAPTIONS_NIGHT = [
+    "Night volleyball hits different.",
+    "Sand, lights, and a rally that would not stop.",
+    "This is why we play under the lights.",
+    "Lights on, game on.",
+    "Late night, big rally.",
+    "Under the lights, nobody gets tired.",
+]
+CAPTIONS_DAY = [
+    "Sun out, rally on.",
+    "Hot sand, cool rally.",
+    "Daytime grind on the sand.",
+    "Sunshine and nonstop hustle.",
 ]
 
-TITLES = ["EPIC RALLY", "RALLY TIME", "DON'T BLINK", "NONSTOP RALLY", "WAIT FOR IT",
-          "LONG RALLY", "POINT OF THE NIGHT", "NO GIVING UP"]
+# cover titles: short (fit the profile-grid crop in 1-2 lines). Never repeated until every
+# one has been used, and never two covers in a row with the same main word.
+TITLES = [
+    "EPIC RALLY", "DON'T BLINK", "WAIT FOR IT", "NO GIVING UP", "RALLY TIME",
+    "KEEP IT UP", "STILL GOING", "NEVER DROP", "HUSTLE MODE", "ALL HEART",
+    "BACK AND FORTH", "ONE MORE TOUCH", "STAY ALIVE", "NO EASY POINTS", "LOCKED IN",
+    "FULL SEND", "DIG DEEP", "SAND WARS", "PURE GRIT", "WHAT A POINT",
+    "INSANE RALLY", "THE GRIND", "TOUCH BY TOUCH", "SAVE AFTER SAVE", "WON'T QUIT",
+    "TEAMWORK", "BEACH BATTLE", "FIGHT FOR IT", "GOOD LUCK SCORING", "ALL GAS",
+    "OFF THE WALL", "HOLD ON", "RALLY OF THE DAY", "ZERO QUIT", "UNREAL",
+    "LEGS ON FIRE", "HEART RATE: HIGH", "TRUST THE DIG", "ONE POINT", "WORTH IT",
+    "BUCKLE UP", "CAN'T STOP US", "SEND IT BACK", "KEEP IT ALIVE", "THE LONG WAY",
+    "NOT TODAY", "TOO GOOD", "HERE WE GO", "THE BATTLE", "COUNT THE TOUCHES",
+    "SAND STORM", "DIG IT", "VIBES ONLY", "SWEAT EQUITY", "MARATHON POINT",
+    "NO BREAKS", "EARNED IT", "NO DROPS", "SAVED BY THE DIG", "WHOLE TEAM",
+    "WAR AT THE NET", "THIS ONE", "WATCH THIS", "LET'S GO", "RELENTLESS",
+]
+TITLES_LONG = [   # 20 s and longer
+    "LONG RALLY", "NONSTOP RALLY", "MARATHON RALLY", "ENDLESS", "NEVER ENDING",
+    "STILL GOING...", "SO MANY TOUCHES", "LONGEST POINT", "THIS WON'T END", "MEGA RALLY",
+]
+TITLES_NIGHT = ["POINT OF THE NIGHT", "NIGHT SHIFT", "UNDER THE LIGHTS", "LIGHTS ON", "AFTER DARK",
+                "MIDNIGHT RALLY", "NIGHT MOVES"]
+TITLES_DAY = ["POINT OF THE DAY", "SUN'S OUT", "HOT SAND", "SUNSHINE RALLY", "DAY GAME", "BEACH DAY"]
+
+SUBTITLES = ["{s} SECOND RALLY", "{s} SECONDS OF HUSTLE", "{s} SECONDS STRAIGHT", "{s} SEC, NO DROP",
+             "RALLY: {s} SECONDS", "{s} SECONDS OF CHAOS", "{s} SECONDS, ALL HEART", "{s} SECONDS OF DEFENSE",
+             "{s} SECONDS LONG", "{s} SECONDS OF GRIT"]
 
 
 # ---------------------------------------------------------------- config
@@ -400,24 +462,60 @@ def ai_caption(cfg, frames, length_s, title):
     return t
 
 
-def pick_fresh(d, key, options):
-    """Pick an option not used in the most recent posts (history in work dir)."""
+def pick_fresh(d, key, options, avoid_words=0):
+    """Pick an option not used before until every option has been used (history in work dir).
+    avoid_words=N: also skip options sharing a main word with the last N picks."""
     hist_path = os.path.join(d["work"], "history.json")
     try:
         hist = json.load(open(hist_path))
     except Exception:
         hist = {}
     used = hist.get(key, [])
-    keep = max(1, len(options) // 2)
+    keep = max(1, len(options) - 1)
     fresh = [o for o in options if o not in used[-keep:]] or list(options)
-    choice = random.choice(fresh)
-    hist[key] = (used + [choice])[-50:]
+    if avoid_words:
+        def words(t):
+            return {w for w in re.findall(r"[A-Z']+", t.upper()) if len(w) > 3}
+        recent = set().union(*[words(t) for t in used[-avoid_words:]]) if used else set()
+        fresh = [o for o in fresh if not words(o) & recent] or fresh
+    # least recently used first, random among them
+    age = {o: (len(used) - 1 - used[::-1].index(o) if o in used else -1) for o in fresh}
+    oldest = min(age.values())
+    choice = random.choice([o for o in fresh if age[o] == oldest] if oldest >= 0 else fresh)
+    hist[key] = (used + [choice])[-400:]
     json.dump(hist, open(hist_path, "w"))
     return choice
 
 
-def local_caption(d, length_s):
-    return pick_fresh(d, "caption", CAPTIONS).format(s=f"{length_s:.0f}")
+def is_night(img_path):
+    """dark frame = night game under lights."""
+    try:
+        from PIL import Image, ImageStat
+        return ImageStat.Stat(Image.open(img_path).convert("L").resize((160, 90))).mean[0] < 85
+    except Exception:
+        return False
+
+
+def pick_title(d, dur, night):
+    pool = TITLES + (TITLES_LONG if dur >= 20 else []) + (TITLES_NIGHT if night else TITLES_DAY)
+    return pick_fresh(d, "title", pool, avoid_words=3)
+
+
+def pick_subtitle(d, dur):
+    return pick_fresh(d, "subtitle", SUBTITLES).format(s=f"{dur:.0f}")
+
+
+def title_pngs(wd, title, sub, maxw=820, size=150):
+    """render the cover title + subtitle (white / yellow, outlined), sized to fit."""
+    t1, t2 = os.path.join(wd, "_title.png"), os.path.join(wd, "_sub.png")
+    _text_png(title, size, (255, 255, 255, 255), maxw).save(t1)
+    _text_png(sub, size * 72 // 150, (255, 216, 77, 255), maxw).save(t2)
+    return t1, t2
+
+
+def local_caption(d, length_s, night=False):
+    pool = CAPTIONS + (CAPTIONS_NIGHT if night else CAPTIONS_DAY)
+    return pick_fresh(d, "caption", pool, avoid_words=2).format(s=f"{length_s:.0f}")
 
 
 def local_artwork(cfg, d, ref_jpg, out_png):
@@ -443,9 +541,10 @@ def build(cfg, d, clip, force=False):
     w -= w % 2; h -= h % 2
 
     style = random.choice(STYLES)
-    title = pick_fresh(d, "title", TITLES)
     ref = os.path.join(wd, "ref.jpg")
     frame(cfg, clip, min(dur * 0.4, max(0, dur - 1)), ref)
+    night = is_night(ref)
+    title, sub = pick_title(d, dur, night), pick_subtitle(d, dur)
     shots = []
     for i, p in enumerate((0.2, 0.5, 0.8)):
         f = os.path.join(wd, f"f{i}.jpg"); frame(cfg, clip, dur * p, f, 640); shots.append(f)
@@ -466,16 +565,15 @@ def build(cfg, d, clip, force=False):
             caption_line = ai_caption(cfg, shots, dur, title)
         except Exception as e:
             log(d, f"   AI caption failed for {name}: {e}")
-    caption_line = caption_line or local_caption(d, dur)
+    caption_line = caption_line or local_caption(d, dur, night)
     caption = f"{caption_line}\n\n{cfg['HASHTAGS']}"
 
     if cfg["VIDEO_MODE"] == "original":
-        return build_cover_only(cfg, d, clip, wd, meta_path, art, title, style, ai_ok, caption, dur, w, h)
+        return build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok, caption, dur, w, h)
 
     # ---- animated intro: slow zoom on artwork + title/subtitle fade-in
     T = float(cfg["INTRO_SECONDS"]); fps = 30; frames_n = int(T * fps)
     fs = max(40, h // 9)
-    sub = f"{dur:.0f} SECOND RALLY"
     zoom = (f"scale={w * 2}:{h * 2}:force_original_aspect_ratio=increase,crop={w * 2}:{h * 2},"
             f"zoompan=z='min(1.0+0.0016*on,1.25)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
             f":d={frames_n}:s={w}x{h}:fps={fps},format=yuv420p,fade=t=in:st=0:d=0.3")
@@ -491,8 +589,7 @@ def build(cfg, d, clip, force=False):
               f":alpha='min(1,max(0,(t-0.7)/0.5))'[v]")
     else:
         # pre-rendered transparent title images (made for 1080p, scaled to fit)
-        t1 = os.path.join(TITLE_DIR, f"title_{slug(title)}.png")
-        t2 = os.path.join(TITLE_DIR, f"sub_{int(round(dur))}.png")
+        t1, t2 = title_pngs(wd, title, sub, maxw=int(0.8 * 1920))
         k = h / 1080
         if os.path.exists(t1) and os.path.exists(t2):
             inputs += ["-loop", "1", "-i", t1, "-loop", "1", "-i", t2]
@@ -618,7 +715,7 @@ def _png_h(path):
     return int.from_bytes(head[20:24], "big")
 
 
-def build_cover_only(cfg, d, clip, wd, meta_path, art, title, style, ai_ok, caption, dur, w, h):
+def build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok, caption, dur, w, h):
     """Post the clip exactly as recorded (no re-encode, HDR kept) with a generated cover."""
     reel = os.path.join(wd, "reel.mp4")
     if os.path.exists(reel):
@@ -658,15 +755,15 @@ def build_cover_only(cfg, d, clip, wd, meta_path, art, title, style, ai_ok, capt
     # title goes at the top or bottom of the safe box, away from the action
     act_y = (cy * h - y) / ch                    # 0 = top of crop, 1 = bottom
     top = act_y > 0.45
-    t1 = os.path.join(TITLE_DIR, f"vtitle_{slug(title)}.png")
-    t2 = os.path.join(TITLE_DIR, f"vsub_{int(round(dur))}.png")
+    # inside the grid crop, clear of the Reel icon in the top-right corner
+    t1, t2 = title_pngs(wd, title, sub)
     bg = ("[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
           "gblur=sigma=30,eq=brightness=-0.12[bg];[0:v]scale=1080:1440[fg];"
           "[bg][fg]overlay=0:240[c]")
     if os.path.exists(t1) and os.path.exists(t2):
         if top:
-            fc = (f"{bg};[c][2:v]overlay=x=(W-w)/2:y=262[c2];"
-                  f"[c2][3:v]overlay=x=(W-w)/2:y=262+{_png_h(t1) - 30}[o]")
+            fc = (f"{bg};[c][2:v]overlay=x=(W-w)/2:y=330[c2];"
+                  f"[c2][3:v]overlay=x=(W-w)/2:y=330+{_png_h(t1) - 30}[o]")
         else:
             sub_y = 1680 - 24 - _png_h(t2)
             fc = (f"{bg};[c][3:v]overlay=x=(W-w)/2:y={sub_y}[c2];"
