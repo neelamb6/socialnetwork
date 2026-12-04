@@ -31,6 +31,7 @@ Usage
 Settings (env or ig_config.env): PLAYS_PER_VIDEO=12  PLAY_MIN_SCORE=1.6  PLAY_PRE=3.0  PLAY_POST=2.5
   PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
   PLAY_NEED_CONTACT=0  skip the ball-contact check on smashes/blocks (faster)
+  PLAY_GROUPS=0      don't sort the clips into per-player folders (plays/players/)
 """
 import json, os, subprocess, sys, time
 
@@ -39,7 +40,8 @@ sys.path.insert(0, HERE)
 import ig_reels as ig
 
 SET = {"PLAYS_PER_VIDEO": "12", "PLAY_MIN_SCORE": "1.6", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
-       "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1", "INPUTS_DIR": ""}
+       "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1",
+       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "INPUTS_DIR": ""}
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
 RULES = 5          # bump when the play rules change: old videos are re-scored from the pose cache
@@ -599,6 +601,12 @@ def main():
         if not only_list:
             done[key] = {"plays": len(keep), "v": RULES}
             json.dump(done, open(done_p, "w"), indent=2)
+    if not only_list and s["PLAY_GROUPS"] != "0":
+        try:
+            import play_groups                             # same person's plays -> plays/players/<folder>
+            play_groups.group(cfg)
+        except Exception as e:
+            say(f"player folders skipped ({e})")
     if not only_list:
         say(f"Clips in {outdir}  (delete any you don't like, then: python3 ig_reels.py post-play)")
 

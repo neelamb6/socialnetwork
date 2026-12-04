@@ -30,7 +30,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
         detect detect-force detect-one detect-list \
         ig-status ig-preview ig-reel ig-stories ig-stories-again \
         ig-carousel-preview ig-carousel ig-animated ig-resume \
-        plays plays-list plays-force plays-queue ig-play-preview ig-play \
+        plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
         cron-show cron-install cron-remove update
 
@@ -90,6 +90,12 @@ plays-list: ## only list the best plays it would cut (VIDEO=name optional)
 
 plays-force: ## re-scan videos already scanned
 	$(PY) $(REPO)/best_plays.py $(VIDEO) --force
+
+plays-group: ## sort play clips into per-player folders (outputs/plays/players/)
+	$(PY) $(REPO)/play_groups.py
+
+plays-regroup: ## forget the auto player folders and sort again (renamed folders are kept)
+	$(PY) $(REPO)/play_groups.py --redo
 
 plays-queue: ## list play clips waiting to be posted
 	@ls -1tr $(OUTPUTS)/plays/inprogress 2>/dev/null | grep mp4 || echo "(empty)"

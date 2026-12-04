@@ -21,6 +21,7 @@ volleyball/
 | `ig_reels.py` | Instagram poster: Reels, highlight Stories, photo carousels, animated Reels, daily schedule |
 | `yt_posts.py` | YouTube poster: full videos from `inputs/`, Shorts from rally clips, daily schedule |
 | `best_plays.py` | Finds the best single plays (smash, block, dive, saved dig) in full input videos and cuts 5-6 s clips into `outputs/plays/inprogress/` |
+| `play_groups.py` | Sorts the play clips of the same person (by outfit, per game day) into `outputs/plays/players/<folder>/` |
 | `ig_titles.tar.gz` | Title graphics, unpacked automatically on first run |
 
 ## Quick start with make
@@ -65,6 +66,7 @@ title and action inside the center 3:4 area so they look right on the profile gr
 python3 -m pip install --user ultralytics   # once: free body-pose model
 make plays            # scan new inputs -> outputs/plays/inprogress/<video>_play_03_smash.mp4 (+ .jpg)
 make plays-list       # only print what it found
+make plays-group      # sort clips into per-player folders (plays/players/)
 make ig-play-preview  # build the next Story without posting
 make ig-play          # post the next play as a Story, then move it to plays/posted
 ```
@@ -83,6 +85,15 @@ count if a teammate plays the ball next (ball saved). For smashes and blocks a s
 for 0.8 s around the hit: a soft set is dropped, a standing hit at the net is kept only when the
 ball is hit hard, and blocks need the ball to touch the hands (`PLAY_NEED_CONTACT=0` turns this off). Delete any clip (and its .jpg/.json) you
 don't like before it posts.
+Plays of the same person are also sorted into `outputs/plays/players/<day>_player_01/` (hard
+links, no extra space, posting is unchanged), each with a `who.jpg` crop of the player. It goes by
+outfit (shirt/skin, shorts, sleeves, cap/hair) within one game day, because faces are too small in
+game footage. It's strict: if unsure it makes a new folder rather than mixing people.
+- Rename a folder to the person's name (`Sam`) and later plays that day keep going there.
+- Same person in two folders, or a wrong one? Move the clips; the tool learns from the folder.
+- `make plays-group` runs it by hand (it also runs after `make plays`); `PLAY_GROUPS=0` turns it off;
+  `PLAY_GROUP_DIST=0.30` (higher = fewer, bigger folders).
+
 Each Story is a square, native-resolution crop on the player with a label (SMASH!, FULL LAYOUT,
 BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
 Settings in `ig_config.env`: `PLAYS_PER_VIDEO=12`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
