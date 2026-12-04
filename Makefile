@@ -45,7 +45,7 @@ setup: ## install ffmpeg, cloudflared, python packages (Ubuntu)
 	$(PY) -m pip install --user numpy pillow
 	mkdir -p $(INPUTS) $(OUTPUTS)/inprogress $(OUTPUTS)/posted $(OUTPUTS)/animated/inprogress $(LOGS)
 
-setup-pose: ## install pose detector for carousels (ultralytics, big download)
+setup-pose: ## install pose + ball detectors for carousels and plays (ultralytics, big download)
 	$(PY) -m pip install --user ultralytics
 
 check: ## check tools, folders and config files

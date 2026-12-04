@@ -18,6 +18,9 @@ How it finds plays (all local, free):
      "At the net" = 2+ players behind the hitter, so SERVES (back line, nobody behind) and
      people standing next to the camera are never picked. Standing sets/free balls are ignored.
   3. Dives and digs only count when a teammate plays the ball next (ball saved, rally goes on).
+     Smashes and blocks: the ball is followed around the hit (YOLO11 sports-ball detector).
+       soft set off the hands -> dropped;  block -> fast ball must touch the hands;
+       standing hit at the net -> kept only if the ball leaves the hand fast.
   4. Best plays first, at least PLAY_GAP seconds apart; weak or tiny far-away players skipped.
 
 Usage
@@ -25,8 +28,9 @@ Usage
   python3 best_plays.py IMG_1234.MOV    # one video (path or name in inputs/)
   python3 best_plays.py --list          # only print what it would cut
   python3 best_plays.py --force         # redo videos already scanned
-Settings (env or ig_config.env): PLAYS_PER_VIDEO=8  PLAY_MIN_SCORE=1.6  PLAY_PRE=3.0  PLAY_POST=2.5
+Settings (env or ig_config.env): PLAYS_PER_VIDEO=12  PLAY_MIN_SCORE=1.6  PLAY_PRE=3.0  PLAY_POST=2.5
   PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
+  PLAY_NEED_CONTACT=0  skip the ball-contact check on smashes/blocks (faster)
 """
 import json, os, subprocess, sys, time
 
@@ -34,9 +38,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ig_reels as ig
 
-SET = {"PLAYS_PER_VIDEO": "8", "PLAY_MIN_SCORE": "1.6", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
-       "PLAY_GAP": "6", "PLAY_CANDIDATES": "60", "PLAY_NEED_SAVE": "1", "INPUTS_DIR": ""}
-RULES = 2          # bump when the play rules change: old videos are re-scored from the pose cache
+SET = {"PLAYS_PER_VIDEO": "12", "PLAY_MIN_SCORE": "1.6", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
+       "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1", "INPUTS_DIR": ""}
+SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
+SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
+RULES = 5          # bump when the play rules change: old videos are re-scored from the pose cache
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".mkv", ".avi")
 
 
@@ -141,19 +147,93 @@ def _same(p, q):
     return abs(p["cx"] - q["cx"]) < 0.5 * max(p["h"], q["h"]) and 0.75 < q["h"] / p["h"] < 1.33
 
 
-def _match(p, ppl):
+def _same_body(p, q):
+    """Same player for jump measuring: close by and the same torso length (arms up/down
+    changes the box height, the torso stays the same)."""
+    r = q["torso"] / p["torso"]
+    return abs(p["cx"] - q["cx"]) < 0.5 * max(p["h"], q["h"]) and 0.75 < r < 1.33
+
+
+def _match(p, ppl, same=_same):
     """Closest detection of the same player in another frame (or None)."""
     best = None
     for q in ppl:
-        if _same(p, q):
+        if same(p, q):
             d = abs(p["cx"] - q["cx"]) + abs(p["feet"] - q["feet"])
             if best is None or d < best[0]:
                 best = (d, q)
     return best[1] if best else None
 
 
+def _full_body(p):
+    """Whole player visible: ankles found and the box is as tall as a standing body.
+    Someone half hidden behind another player has a box ending at the waist."""
+    return p["hip_feet"] < 1.99 and p["h"] >= 2.6 * p["torso"]
+
+
+def _tracks(frames):
+    """Follow every player frame to frame (small steps are reliable, big jumps between
+    far-apart frames are not). Returns per frame {person index: track id} and the camera's
+    vertical drift per frame (phone moving/tilting), measured from all matched players."""
+    import math
+    ids, cam, nxt = [], [0.0], 0
+    prev = None
+    for k, (_, ppl) in enumerate(frames):
+        cur = {}
+        if prev is not None:
+            pairs = []
+            for a_, p in enumerate(frames[k - 1][1]):
+                for b_, q in enumerate(ppl):
+                    c = (abs(p["cx"] - q["cx"]) + abs(p["feet"] - q["feet"])) / max(p["h"], q["h"]) \
+                        + 1.5 * abs(math.log(q["torso"] / p["torso"]))
+                    if c < 1.1:
+                        pairs.append((c, a_, b_))
+            pairs.sort()
+            used_a, used_b, dy = set(), set(), []
+            for c, a_, b_ in pairs:
+                if a_ in used_a or b_ in used_b:
+                    continue
+                used_a.add(a_); used_b.add(b_)
+                cur[b_] = prev[a_]
+                dy.append(ppl[b_]["feet"] - frames[k - 1][1][a_]["feet"])
+            dy.sort()
+            cam.append(cam[-1] + (dy[len(dy) // 2] if len(dy) >= 3 else 0.0))
+        for b_ in range(len(ppl)):
+            if b_ not in cur:
+                cur[b_] = nxt; nxt += 1
+        ids.append(cur)
+        prev = cur
+    return ids, cam
+
+
+def _lift(frames, i, p, trk):
+    """How far the player's feet are off the ground at frame i, in standing heights.
+    A jump goes up AND comes down: the feet must be lower both before and after (within
+    0.9 s). Walking toward the net also moves the feet up the picture but never back down."""
+    if not _full_body(p):
+        return 0.0, 0.0
+    ids, cam = trk
+    me = ids[i][frames[i][1].index(p)]
+    here = p["feet"] - cam[i]
+    stand = 3.3 * p["torso"]
+    side = {True: [], False: []}
+    for j in range(max(0, i - 5), min(len(frames), i + 6)):
+        if j == i:
+            continue
+        for k, q in enumerate(frames[j][1]):
+            if ids[j][k] == me and _full_body(q):
+                side[j < i].append((q["feet"] - cam[j]) - here)
+    run_in = max(side[True] or [0.0]) / stand           # moved up the picture = ran in toward the net
+    if side[True] and side[False]:
+        return min(max(side[True]), max(side[False])) / stand, run_in
+    one = max(side[True] or side[False] or [0.0]) / stand
+    # jump at the edge of the checked moment: only one side seen. Count it only when the
+    # rise is big (walking toward the net moves the feet much less)
+    return (one if one >= 0.25 else 0.0), run_in
+
+
 def score_window(frames, W, H):
-    """frames: [(t, [people])]. Returns the best play in this window or None.
+    """frames: [(t, [people])]. Returns the best play of each kind in this window (list).
 
     Only four kinds count:
       smash : hitting arm high above the head, off the ground, AT THE NET
@@ -164,7 +244,8 @@ def score_window(frames, W, H):
     at the back line with nobody behind, so serves - and players standing next to the camera -
     never count. Standing overhead touches (sets, free balls, catching the ball) are ignored.
     """
-    best = None
+    best = {}
+    trk = _tracks(frames)
     for i, (t, ppl) in enumerate(frames):
         for p in ppl:
             if p["h"] < 0.15 * H:                           # far-away dot of a player
@@ -172,34 +253,166 @@ def score_window(frames, W, H):
             if p["feet"] > 0.96 * H or p["box"][0] < 2 or p["box"][2] > W - 2:
                 continue                                    # cut off by the frame edge: can't judge
             size = min(1.0, p["h"] / (0.30 * H)) ** 0.7     # near-side players count most
-            kind, s = None, 0.0
+            kind, s, need_ball = None, 0.0, False
             bw = p["box"][2] - p["box"][0]
             legs = p["hip_feet"] < 1.99                     # ankles were found
             if legs and p["hip_feet"] < 0.7 and (p["ang"] > 55 or (bw > 1.0 * p["h"] and p["ang"] > 35)):
                 kind, s = "dive", 3.0                       # hips at ankle height = down on the sand
                 size = min(1.0, bw / (0.30 * H)) ** 0.7     # laid-out body: judge size by its length
-            elif p["arm"] >= 1.0:
+            elif p["arm"] >= 0.85:
                 # airborne: feet higher now than 0.3-0.8 s before/after
-                lift = 0.0
-                for j in range(max(0, i - 5), min(len(frames), i + 6)):
-                    if j != i:
-                        q = _match(p, frames[j][1])
-                        if q:
-                            lift = max(lift, (q["feet"] - p["feet"]) / p["h"])
+                lift, run_in = _lift(frames, i, p, trk)
                 behind = sum(1 for q in ppl if q is not p and q["h"] >= 0.10 * H
                              and q["feet"] > p["feet"] + 0.03 * H)
                 at_net = behind >= 2 and p["h"] <= 0.5 * H
-                if lift > 0.10 and at_net:
-                    both_up = p["wr_gap"] < 1.0 and p["wr_y"] < -0.7
+                # a jump at the net, or a hard hit at the net straight after running in
+                # (arm fully stretched). A raised hand while walking/standing doesn't count.
+                attack = lift > 0.10 or (p["arm"] >= 1.15 and run_in >= 0.15)
+                if attack and at_net:
+                    both_up = p["wr_gap"] < 0.7 and p["wr_y"] < -0.9   # both hands high, side by side
                     kind = "block" if both_up else "smash"
-                    s = min(p["arm"], 2.2) * (1.0 + 4.0 * min(lift, 0.35))
+                    # every jump at the net passes; higher jump / reach ranks first.
+                    # No size penalty: all net players are about the same distance away.
+                    s = 2.0 + min(max(lift, run_in / 2), 0.4) / 0.4 + 0.5 * min(max(p["arm"] - 0.85, 0.0), 0.6) / 0.6
+                    size = 1.0
+                elif at_net and p["arm"] >= 1.0:
+                    # standing / small-hop hit at the net: only kept if the ball check
+                    # sees a hard hit (or a block of one) - never on the pose alone
+                    both_up = p["wr_gap"] < 0.7 and p["wr_y"] < -0.9
+                    kind, s, size = ("block" if both_up else "smash"), 1.7 + 0.3 * min(p["arm"] - 1.0, 0.5) / 0.5, 1.0
+                    need_ball = True
             elif legs and p["hip_knee"] < 0.55 and p["hip_feet"] < 1.15 and p["wr_gap"] < 0.6 and p["wr_y"] > 0.6:
                 low = max(0.0, 1.15 - p["hip_feet"])
                 kind, s = "dig", 2.0 + 2.0 * low            # deep low forearm pass = great receive
-            if kind and s * size > (best["score"] if best else 0):
-                best = {"t": round(t, 2), "kind": kind, "score": round(float(s * size), 3),
-                        "box": [float(v) for v in (p["box"][0] / W, p["box"][1] / H, p["box"][2] / W, p["box"][3] / H)]}
-    return best
+            if kind and s * size > (best[kind]["score"] if kind in best else 0):
+                best[kind] = {"t": round(t, 2), "kind": kind, "score": round(float(s * size), 3), "need_ball": need_ball,
+                              "box": [float(v) for v in (p["box"][0] / W, p["box"][1] / H,
+                                                         p["box"][2] / W, p["box"][3] / H)]}
+    out = list(best.values())                               # smash and block = same moment: keep one
+    if "smash" in best and "block" in best and abs(best["smash"]["t"] - best["block"]["t"]) < 1.0:
+        out.remove(min(best["smash"], best["block"], key=lambda b: b["score"]))
+    return out
+
+
+_BALL = None
+
+
+def ball_model():
+    """Free local object detector (YOLO11, 'sports ball' class) used to see the ball."""
+    global _BALL
+    if _BALL is None:
+        from ultralytics import YOLO
+        cwd = os.getcwd()
+        os.chdir(HERE)                                  # model file (~19 MB) downloads next to the script once
+        try:
+            _BALL = YOLO("yolo11s.pt")
+        finally:
+            os.chdir(cwd)
+    return _BALL
+
+
+def ball_contact(cfg, video, play, fps=12, half=0.8):
+    """Watch the ball around a smash/block moment. Returns (kind or None, info).
+
+    contact = the ball passes within reach of the player's hands while they are above the head
+    smash   = after contact the ball flies off fast (a hit, not a set)
+    block   = the ball came in fast (an attack) and the player's hands stopped/turned it
+    A slow ball in and out is a set / tip / free ball -> None.
+    Speeds are in the player's torso lengths per second, so near and far players compare."""
+    import math
+    import numpy as np
+    det, pm = ball_model(), ig.pose_model()
+    W, H = 1920, 1080
+    st = max(0.0, play["t"] - half)
+    pr = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-ss", f"{st:.2f}", "-t", f"{2 * half:.2f}", "-i", video,
+                           "-an", "-vf", f"fps={fps},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    bx = play["box"]
+    tx, ty = (bx[0] + bx[2]) / 2 * W, (bx[1] + bx[3]) / 2 * H        # where the player is
+    frames = []
+    while True:
+        b = pr.stdout.read(W * H * 3)
+        if len(b) < W * H * 3:
+            break
+        img = np.frombuffer(b, np.uint8).reshape(H, W, 3)
+        r = det(img, verbose=False, imgsz=1920, classes=[32], conf=0.12)[0]
+        balls = [(float(x), float(y), float(c)) for (x, y, _, _), c in
+                 zip(r.boxes.xywh.cpu().numpy(), r.boxes.conf.cpu().numpy())]
+        rp = pm(img, verbose=False, imgsz=1280)[0]
+        me = None
+        if rp.keypoints is not None:
+            for k in rp.keypoints.data.cpu().numpy():
+                x, y, c = k[:, 0], k[:, 1], k[:, 2]
+                if min(c[5], c[6], c[11], c[12]) < 0.4:
+                    continue
+                cx, cy = float(np.mean(x[[5, 6, 11, 12]])), float(np.mean(y[[5, 6, 11, 12]]))
+                d = math.hypot(cx - tx, cy - ty)
+                if me is None or d < me[0]:
+                    torso = math.hypot((x[5] + x[6]) / 2 - (x[11] + x[12]) / 2, (y[5] + y[6]) / 2 - (y[11] + y[12]) / 2)
+                    me = (d, cx, cy, torso, (y[5] + y[6]) / 2,
+                          [(float(x[i]), float(y[i])) for i in (9, 10) if c[i] > 0.3])
+        if me:
+            tx, ty = me[1], me[2]                       # follow the player as they move
+        frames.append({"t": st + len(frames) / fps, "balls": balls, "me": me})
+    pr.wait()
+    # drop balls lying still on the sand / held by people waiting (same spot for several frames)
+    for i, f in enumerate(frames):
+        f["ball"] = None
+        moving = []
+        for (x, y, c) in f["balls"]:
+            still = sum(1 for g in frames[max(0, i - 3):i + 4] if g is not f and
+                        any(math.hypot(x - a, y - b_) < 6 for a, b_, _ in g["balls"]))
+            if still < 2:
+                moving.append((c, x, y))
+        if moving:
+            f["ball"] = max(moving)[1:]
+    # closest approach of the ball to a raised hand (along the ball's path between frames)
+    best = None
+    for i in range(len(frames) - 1):
+        f, g = frames[i], frames[i + 1]
+        if not f["me"] or not f["ball"]:
+            continue
+        _, _, _, torso, sh_y, wr = f["me"]
+        p0 = f["ball"]
+        p1 = g["ball"] or p0
+        for (wx, wy) in wr:
+            if wy > sh_y:                               # hand not above the shoulder
+                continue
+            vx, vy = p1[0] - p0[0], p1[1] - p0[1]
+            L = vx * vx + vy * vy
+            u = 0.0 if L == 0 else max(0.0, min(1.0, ((wx - p0[0]) * vx + (wy - p0[1]) * vy) / L))
+            d = math.hypot(p0[0] + u * vx - wx, p0[1] + u * vy - wy) / max(torso, 1.0)
+            if best is None or d < best[0]:
+                best = (d, i, torso)
+    info = {"reach": round(best[0], 2) if best else None}
+    if not best or best[0] > 1.0:
+        return None, info                               # the ball never got to the hands
+
+    def speed(idx):
+        pts = [(frames[k]["t"], frames[k]["ball"]) for k in idx if 0 <= k < len(frames) and frames[k]["ball"]]
+        if len(pts) < 2:
+            return None
+        (t0, a), (t1, b_) = pts[0], pts[-1]
+        return math.hypot(b_[0] - a[0], b_[1] - a[1]) / (t1 - t0) / best[2]
+
+    i = best[1]
+    v_in, v_out = speed(range(i - 3, i + 1)), speed(range(i + 1, i + 5))
+    info.update(v_in=v_in and round(v_in, 1), v_out=v_out and round(v_out, 1), at=round(frames[i]["t"], 2))
+    return contact_kind(info), info
+
+
+def contact_kind(info):
+    """smash / block / set / None (unclear) from the measured ball contact."""
+    if info.get("reach") is None or info["reach"] > 1.0:
+        return None
+    v_in, v_out = info.get("v_in"), info.get("v_out")
+    if v_out is not None and v_out >= SMASH_SPEED:
+        return "smash"
+    if v_in is not None and v_in >= SMASH_SPEED and (v_out is None or v_out < v_in):
+        return "block"
+    if v_out is not None and v_out < SET_SPEED and (v_in or 0) < SMASH_SPEED:
+        return "set"                                        # ball clearly just lifted (set / free ball)
+    return None
 
 
 def team_touch_after(cfg, video, play, W=1280, H=720, fps=6):
@@ -310,19 +523,25 @@ def main():
         say(f"== {name}  ({dur / 60:.1f} min)  motion scan...")
         cache_p = os.path.join(base, ".pose_cache.json")
         cache = json.load(open(cache_p)) if os.path.exists(cache_p) else {}
-        if key in cache and not force:
-            windows = cache[key]
-        else:
-            cands = motion_candidates(cfg, v, dur, int(s["PLAY_CANDIDATES"]), float(s["PLAY_GAP"]))
-            say(f"   {len(cands)} busy moments -> checking body poses")
-            windows = pose_plays(cfg, v, cands, w, h)
-            cache[key] = windows
+        want = int(s["PLAY_CANDIDATES"]) if s["PLAY_CANDIDATES"] != "auto" else max(60, int(dur / 6))
+        if force or key not in cache:
+            cache[key], cache[key + "#n"] = [], 0
+        windows = cache[key]
+        if cache.get(key + "#n", 60) < want:                # first scan, or older scan with fewer moments
+            cands = motion_candidates(cfg, v, dur, want, float(s["PLAY_GAP"]))
+            have = [(f[0][0] + f[-1][0]) / 2 for f in windows if f]
+            new = [c for c in cands if all(abs(c - u) > 1.5 for u in have)]
+            say(f"   {len(cands)} busy moments ({len(new)} new) -> checking body poses")
+            windows += pose_plays(cfg, v, new, w, h)
+            cache[key], cache[key + "#n"] = windows, want
             json.dump(cache, open(cache_p, "w"))
-        plays = [b for b in (score_window(f, 1280, 720) for f in windows) if b]
+        plays = [b for f in windows for b in score_window(f, 1280, 720)]
         plays.sort(key=lambda p: -p["score"])
         save_p = os.path.join(base, ".save_cache.json")
         saves = json.load(open(save_p)) if os.path.exists(save_p) else {}
-        keep = []
+        con_p = os.path.join(base, ".contact_cache.json")
+        contacts = json.load(open(con_p)) if os.path.exists(con_p) else {}
+        keep, checked = [], 0
         for p in plays:
             if p["score"] < float(s["PLAY_MIN_SCORE"]):
                 continue
@@ -335,6 +554,30 @@ def main():
                     json.dump(saves, open(save_p, "w"))
                 if not saves[ck]:
                     say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
+                    continue
+            if p.get("need_ball") and (s["PLAY_NEED_CONTACT"] == "0" or checked >= 40):
+                continue
+            if p["kind"] in ("smash", "block") and s["PLAY_NEED_CONTACT"] != "0":
+                checked += p.get("need_ball", False) and f"{key}@{p['t']}" not in contacts
+                ck = f"{key}@{p['t']}"
+                if ck not in contacts:
+                    try:
+                        contacts[ck] = list(ball_contact(cfg, v, p))
+                    except Exception as e:                 # no ball model etc: keep the pose decision
+                        say(f"   ball check failed ({e}); keeping pose result")
+                        contacts[ck] = ["?", {}]
+                    json.dump(contacts, open(con_p, "w"))
+                kind, info = contacts[ck]
+                kind = "?" if kind == "?" else contact_kind(info)
+                if kind in ("smash", "block"):
+                    p["kind"] = kind
+                elif p.get("need_ball"):
+                    continue                               # standing hit without a hard ball: not a highlight
+                elif kind == "?" or (p["kind"] == "smash" and kind != "set"):
+                    pass                                   # ball not visible: trust the body pose (smash only)
+                else:
+                    why = "ball only set, not hit" if kind == "set" else "no ball contact on the block"
+                    say(f"   skip {p['kind']} at {p['t']:.1f}s: {why}")
                     continue
             keep.append(p)
             if len(keep) >= int(s["PLAYS_PER_VIDEO"]):

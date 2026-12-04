@@ -70,20 +70,24 @@ make ig-play          # post the next play as a Story, then move it to plays/pos
 ```
 How plays are found: a fast motion scan of the whole video picks the busiest moments, then the
 pose model checks each one. Only four kinds are kept:
-- smash: hitting arm above the head, off the ground, at the net
-- block: both hands up above the head, off the ground, at the net
+- smash: hitting arm above the head at the net, and the ball leaves the hand fast
+- block: both hands up at the net, and a fast ball actually hits the hands (a jump with no
+  ball contact, or a jump set, is not a block)
 - dive: body laid out with the hips down on the sand
 - dig: very low stance with arms together
 
 "At the net" means 2+ players behind the hitter, so serves (back line, nobody behind) and people
 next to the camera are never picked; standing sets/free balls are ignored. Dives and digs only
-count if a teammate plays the ball next (ball saved). Delete any clip (and its .jpg/.json) you
+count if a teammate plays the ball next (ball saved). For smashes and blocks a second free model
+(YOLO11 `sports ball`, `yolo11s.pt`, ~19 MB, downloads once next to the script) follows the ball
+for 0.8 s around the hit: a soft set is dropped, a standing hit at the net is kept only when the
+ball is hit hard, and blocks need the ball to touch the hands (`PLAY_NEED_CONTACT=0` turns this off). Delete any clip (and its .jpg/.json) you
 don't like before it posts.
 Each Story is a square, native-resolution crop on the player with a label (SMASH!, FULL LAYOUT,
 BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
-Settings in `ig_config.env`: `PLAYS_PER_VIDEO=8`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
+Settings in `ig_config.env`: `PLAYS_PER_VIDEO=12`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
 `PLAY_NEED_SAVE=1` (0 = keep dives/digs even when the ball wasn't saved).
-About 10-15 min per hour of video on a laptop CPU.
+About 15-25 min per hour of video on a laptop CPU (the ball check adds ~10-15 s per smash/block).
 
 ## YouTube (`yt_posts.py`)
 One-time setup in Google Cloud: create a project, enable YouTube Data API v3,
