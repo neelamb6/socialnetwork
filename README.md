@@ -30,6 +30,7 @@ make            # list every command
 make setup      # Ubuntu: ffmpeg, cloudflared, numpy, pillow, folders
 make check      # what is installed / missing
 make detect     # inputs -> rally clips   (make detect MIN_RALLY=20)
+make detect DETECT_JOBS=3   # process 3 videos at the same time (default 2, 1 = one by one)
 make status     # Instagram + YouTube queues
 make ig-reel    # post next Reel          make ig-stories / ig-carousel / ig-animated
 make yt-short   # next Short              make yt-video
@@ -98,6 +99,7 @@ Each Story is a square, native-resolution crop on the player with a label (SMASH
 BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
 Settings in `ig_config.env`: `PLAYS_PER_VIDEO=12`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
 `PLAY_NEED_SAVE=1` (0 = keep dives/digs even when the ball wasn't saved).
+When 2+ new videos are waiting, they are scanned at the same time (`PLAY_WORKERS=2`, 1 = one by one).
 About 15-25 min per hour of video on a laptop CPU (the ball check adds ~10-15 s per smash/block).
 
 ## YouTube (`yt_posts.py`)

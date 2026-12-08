@@ -5,6 +5,7 @@
 #   ./run_volley_highlights.sh                 # process all new videos
 #   ./run_volley_highlights.sh --top 8         # extra options go to the Python script
 #   FORCE=1 ./run_volley_highlights.sh         # re-process videos already done
+#   DETECT_JOBS=3 ./run_volley_highlights.sh   # videos at the same time (default 2, 1 = one by one)
 #
 # Output: all files go flat into outputs/inprogress/, prefixed by video name:
 #   <video>_rally_XX.mp4, <video>_highlight_reel.mp4
@@ -53,39 +54,72 @@ if [ ${#videos[@]} -eq 0 ]; then
 fi
 
 echo "Found ${#videos[@]} video(s) in $INPUT_DIR"
-ok=0; skipped=0; failed=0; none=0
+JOBS="${DETECT_JOBS:-2}"                      # videos processed at the same time (1 = one by one)
+results="$(mktemp -d "${TMPDIR:-/tmp}/volley_res.XXXXXX")"
+skipped=0
 
-for video in "${videos[@]}"; do
+process_one() {                               # one video; result word goes to $results/<name>
+  local video="$1"; shift
+  local name work log start rc tag
   name="$(basename "${video%.*}")"
-
-  if grep -qxF "$name" "$PROCESSED" && [ "${FORCE:-0}" != "1" ]; then
-    echo "-- Skipping $name (already processed; use FORCE=1 to redo)"
-    skipped=$((skipped+1)); continue
-  fi
-
-  echo "== Processing $name"
+  tag=""; [ "$JOBS" -gt 1 ] && tag="[$name] "
+  echo "== ${tag}Processing $name"
   work="$(mktemp -d "${TMPDIR:-/tmp}/volley.XXXXXX")"
   log="$LOG_DIR/$name.log"
   start=$(date +%s)
-  "$PYTHON" -B "$PY_SCRIPT" "$video" --out "$work" "$@" 2>&1 | tee "$log"
-  rc=${PIPESTATUS[0]}
+  if [ "$JOBS" -gt 1 ]; then
+    "$PYTHON" -B "$PY_SCRIPT" "$video" --out "$work" "$@" > "$log" 2>&1
+    rc=$?
+  else
+    "$PYTHON" -B "$PY_SCRIPT" "$video" --out "$work" "$@" 2>&1 | tee "$log"
+    rc=${PIPESTATUS[0]}
+  fi
   if [ $rc -eq 0 ] && [ -f "$work/highlight_reel.mp4" ]; then
     for f in "$work"/*.mp4; do
       mv -f "$f" "$OUTPUT_DIR/${name}_$(basename "$f")"
     done
     grep -qxF "$name" "$PROCESSED" || echo "$name" >> "$PROCESSED"
-    echo "   Done in $(( $(date +%s) - start ))s -> $OUTPUT_DIR/${name}_*"
-    ok=$((ok+1))
+    echo "   ${tag}Done in $(( $(date +%s) - start ))s -> $OUTPUT_DIR/${name}_*"
+    echo ok > "$results/$name"
   elif [ $rc -eq 3 ]; then
     grep -qxF "$name" "$PROCESSED" || echo "$name" >> "$PROCESSED"
-    echo "   No rallies in $name (nothing created)"
-    none=$((none+1))
+    echo "   ${tag}No rallies in $name (nothing created)"
+    echo none > "$results/$name"
   else
-    echo "   FAILED: $name (see $log)"
-    failed=$((failed+1))
+    echo "   ${tag}FAILED: $name (see $log)"
+    echo failed > "$results/$name"
   fi
   rm -rf "$work"
+}
+
+todo=()
+for video in "${videos[@]}"; do
+  name="$(basename "${video%.*}")"
+  if grep -qxF "$name" "$PROCESSED" && [ "${FORCE:-0}" != "1" ]; then
+    echo "-- Skipping $name (already processed; use FORCE=1 to redo)"
+    skipped=$((skipped+1)); continue
+  fi
+  todo+=("$video")
 done
+[ ${#todo[@]} -lt "$JOBS" ] && JOBS=${#todo[@]}
+[ "$JOBS" -lt 1 ] && JOBS=1
+[ "$JOBS" -gt 1 ] && echo "Processing ${#todo[@]} videos, $JOBS at a time (logs in $LOG_DIR)"
+
+for video in ${todo[@]+"${todo[@]}"}; do
+  if [ "$JOBS" -gt 1 ]; then
+    process_one "$video" "$@" &
+    while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do sleep 2; done
+  else
+    process_one "$video" "$@"
+  fi
+done
+wait
+
+ok=0; none=0; failed=0
+for r in "$results"/*; do
+  case "$(cat "$r")" in ok) ok=$((ok+1));; none) none=$((none+1));; *) failed=$((failed+1));; esac
+done
+rm -rf "$results"
 
 echo
 echo "Summary: $ok with highlights, $none without rallies, $skipped skipped, $failed failed"

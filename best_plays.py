@@ -31,6 +31,7 @@ Usage
 Settings (env or ig_config.env): PLAYS_PER_VIDEO=12  PLAY_MIN_SCORE=1.6  PLAY_PRE=3.0  PLAY_POST=2.5
   PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
   PLAY_NEED_CONTACT=0  skip the ball-contact check on smashes/blocks (faster)
+  PLAY_WORKERS=2     videos scanned at the same time (1 = one by one)
   PLAY_GROUPS=0      don't sort the clips into per-player folders (plays/players/)
 """
 import json, os, subprocess, sys, time
@@ -41,7 +42,7 @@ import ig_reels as ig
 
 SET = {"PLAYS_PER_VIDEO": "12", "PLAY_MIN_SCORE": "1.6", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
        "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1",
-       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "INPUTS_DIR": ""}
+       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "PLAY_WORKERS": "2", "INPUTS_DIR": ""}
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
 RULES = 5          # bump when the play rules change: old videos are re-scored from the pose cache
@@ -66,8 +67,31 @@ def settings(cfg):
     return s
 
 
+_TAG = ""                                               # "[IMG_1234] " when videos run in parallel
+
+
 def say(msg):
-    print(f"{time.strftime('%H:%M:%S')}  {msg}", flush=True)
+    print(f"{time.strftime('%H:%M:%S')}  {_TAG}{msg}", flush=True)
+
+
+# ------------------------------------------------------------ shared json files (safe in parallel)
+def jload(path):
+    try:
+        return json.load(open(path))
+    except Exception:
+        return {}
+
+
+def jset(path, items, indent=None):
+    """merge items into a json file under a lock, so parallel videos never lose each other's data."""
+    import fcntl
+    with open(path + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        d = jload(path)
+        d.update(items)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        json.dump(d, open(tmp, "w"), indent=indent)
+        os.replace(tmp, path)
 
 
 # ------------------------------------------------------------ pass 1: motion scan
@@ -496,6 +520,112 @@ def cut(cfg, s, video, play, out):
 
 
 # ------------------------------------------------------------ main
+def scan_video(cfg, s, v, only_list=False, force=False):
+    """find, check and cut the best plays of one video."""
+    base = os.path.join(cfg["OUTPUTS_DIR"], "plays")
+    outdir = os.path.join(base, "inprogress")
+    name = os.path.splitext(os.path.basename(v))[0]
+    key = f"{os.path.basename(v)}:{os.path.getsize(v)}"
+    dur, w, h = ig.probe(cfg, v)
+    say(f"== {name}  ({dur / 60:.1f} min)  motion scan...")
+    cache_p = os.path.join(base, ".pose_cache.json")
+    cache = jload(cache_p)
+    want = int(s["PLAY_CANDIDATES"]) if s["PLAY_CANDIDATES"] != "auto" else max(60, int(dur / 6))
+    if force or key not in cache:
+        cache[key], cache[key + "#n"] = [], 0
+    windows = cache[key]
+    if cache.get(key + "#n", 60) < want:                # first scan, or older scan with fewer moments
+        cands = motion_candidates(cfg, v, dur, want, float(s["PLAY_GAP"]))
+        have = [(f[0][0] + f[-1][0]) / 2 for f in windows if f]
+        new = [c for c in cands if all(abs(c - u) > 1.5 for u in have)]
+        say(f"   {len(cands)} busy moments ({len(new)} new) -> checking body poses")
+        windows += pose_plays(cfg, v, new, w, h)
+        jset(cache_p, {key: windows, key + "#n": want})
+    del cache
+    plays = [b for f in windows for b in score_window(f, 1280, 720)]
+    plays.sort(key=lambda p: -p["score"])
+    save_p = os.path.join(base, ".save_cache.json")
+    saves = jload(save_p)
+    con_p = os.path.join(base, ".contact_cache.json")
+    contacts = jload(con_p)
+    keep, checked = [], 0
+    for p in plays:
+        if p["score"] < float(s["PLAY_MIN_SCORE"]):
+            continue
+        if not all(abs(p["t"] - q["t"]) >= float(s["PLAY_GAP"]) for q in keep):
+            continue
+        if p["kind"] in ("dig", "dive") and s["PLAY_NEED_SAVE"] != "0":
+            ck = f"{key}@{p['t']}"
+            if ck not in saves:
+                saves[ck] = team_touch_after(cfg, v, p)
+                jset(save_p, {ck: saves[ck]})
+            if not saves[ck]:
+                say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
+                continue
+        if p.get("need_ball") and (s["PLAY_NEED_CONTACT"] == "0" or checked >= 40):
+            continue
+        if p["kind"] in ("smash", "block") and s["PLAY_NEED_CONTACT"] != "0":
+            ck = f"{key}@{p['t']}"
+            checked += p.get("need_ball", False) and ck not in contacts
+            if ck not in contacts:
+                try:
+                    contacts[ck] = list(ball_contact(cfg, v, p))
+                except Exception as e:                 # no ball model etc: keep the pose decision
+                    say(f"   ball check failed ({e}); keeping pose result")
+                    contacts[ck] = ["?", {}]
+                jset(con_p, {ck: contacts[ck]})
+            kind, info = contacts[ck]
+            kind = "?" if kind == "?" else contact_kind(info)
+            if kind in ("smash", "block"):
+                p["kind"] = kind
+            elif p.get("need_ball"):
+                continue                               # standing hit without a hard ball: not a highlight
+            elif kind == "?" or (p["kind"] == "smash" and kind != "set"):
+                pass                                   # ball not visible: trust the body pose (smash only)
+            else:
+                why = "ball only set, not hit" if kind == "set" else "no ball contact on the block"
+                say(f"   skip {p['kind']} at {p['t']:.1f}s: {why}")
+                continue
+        keep.append(p)
+        if len(keep) >= int(s["PLAYS_PER_VIDEO"]):
+            break
+    keep.sort(key=lambda p: p["t"])
+    if not keep:
+        say("   no strong plays found")
+    if not only_list:                                  # re-scan: replace this video's old, unposted clips
+        for f in os.listdir(outdir):
+            if f.startswith(name + "_play_") and f.endswith((".mp4", ".jpg", ".json")):
+                os.remove(os.path.join(outdir, f))
+    for i, p in enumerate(keep, 1):
+        out = os.path.join(outdir, f"{name}_play_{i:02d}_{p['kind']}.mp4")
+        mm, ss = divmod(p["t"], 60)
+        say(f"   {i:2d}. {p['kind']:5s} at {int(mm)}:{ss:04.1f}  score {p['score']:.2f}"
+            + ("" if only_list else f"  -> {os.path.basename(out)}"))
+        if not only_list:
+            cut(cfg, s, v, p, out)
+    if not only_list:
+        jset(os.path.join(base, ".scanned.json"), {key: {"plays": len(keep), "v": RULES}}, indent=2)
+    return len(keep)
+
+
+def _worker(job):
+    """one video in its own process (parallel mode)."""
+    global _TAG
+    v, only_list, force, n = job
+    _TAG = f"[{os.path.splitext(os.path.basename(v))[0]}] "
+    try:
+        import torch                                   # share the CPU cores between the videos
+        torch.set_num_threads(max(1, (os.cpu_count() or 2) // n))
+    except Exception:
+        pass
+    cfg = ig.load_config()
+    try:
+        return scan_video(cfg, settings(cfg), v, only_list, force)
+    except Exception as e:
+        say(f"FAILED: {e}")
+        return None
+
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     only_list, force = "--list" in sys.argv, "--force" in sys.argv
@@ -504,8 +634,7 @@ def main():
     base = os.path.join(cfg["OUTPUTS_DIR"], "plays")
     outdir = os.path.join(base, "inprogress")
     os.makedirs(outdir, exist_ok=True); os.makedirs(os.path.join(base, "posted"), exist_ok=True)
-    done_p = os.path.join(base, ".scanned.json")
-    done = json.load(open(done_p)) if os.path.exists(done_p) else {}
+    done = jload(os.path.join(base, ".scanned.json"))
 
     if args:
         vids = [a if os.path.exists(a) else os.path.join(s["INPUTS_DIR"], a) for a in args]
@@ -515,92 +644,24 @@ def main():
     vids = [v for v in vids if os.path.exists(v)]
     if not vids:
         say(f"No videos in {s['INPUTS_DIR']}"); return
-
+    todo = []
     for v in vids:
-        name = os.path.splitext(os.path.basename(v))[0]
         key = f"{os.path.basename(v)}:{os.path.getsize(v)}"
         if isinstance(done.get(key), dict) and done[key].get("v") == RULES and not force and not only_list:
-            say(f"-- {name}: already scanned ({done[key]['plays']} plays). --force to redo"); continue
-        dur, w, h = ig.probe(cfg, v)
-        say(f"== {name}  ({dur / 60:.1f} min)  motion scan...")
-        cache_p = os.path.join(base, ".pose_cache.json")
-        cache = json.load(open(cache_p)) if os.path.exists(cache_p) else {}
-        want = int(s["PLAY_CANDIDATES"]) if s["PLAY_CANDIDATES"] != "auto" else max(60, int(dur / 6))
-        if force or key not in cache:
-            cache[key], cache[key + "#n"] = [], 0
-        windows = cache[key]
-        if cache.get(key + "#n", 60) < want:                # first scan, or older scan with fewer moments
-            cands = motion_candidates(cfg, v, dur, want, float(s["PLAY_GAP"]))
-            have = [(f[0][0] + f[-1][0]) / 2 for f in windows if f]
-            new = [c for c in cands if all(abs(c - u) > 1.5 for u in have)]
-            say(f"   {len(cands)} busy moments ({len(new)} new) -> checking body poses")
-            windows += pose_plays(cfg, v, new, w, h)
-            cache[key], cache[key + "#n"] = windows, want
-            json.dump(cache, open(cache_p, "w"))
-        plays = [b for f in windows for b in score_window(f, 1280, 720)]
-        plays.sort(key=lambda p: -p["score"])
-        save_p = os.path.join(base, ".save_cache.json")
-        saves = json.load(open(save_p)) if os.path.exists(save_p) else {}
-        con_p = os.path.join(base, ".contact_cache.json")
-        contacts = json.load(open(con_p)) if os.path.exists(con_p) else {}
-        keep, checked = [], 0
-        for p in plays:
-            if p["score"] < float(s["PLAY_MIN_SCORE"]):
-                continue
-            if not all(abs(p["t"] - q["t"]) >= float(s["PLAY_GAP"]) for q in keep):
-                continue
-            if p["kind"] in ("dig", "dive") and s["PLAY_NEED_SAVE"] != "0":
-                ck = f"{key}@{p['t']}"
-                if ck not in saves:
-                    saves[ck] = team_touch_after(cfg, v, p)
-                    json.dump(saves, open(save_p, "w"))
-                if not saves[ck]:
-                    say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
-                    continue
-            if p.get("need_ball") and (s["PLAY_NEED_CONTACT"] == "0" or checked >= 40):
-                continue
-            if p["kind"] in ("smash", "block") and s["PLAY_NEED_CONTACT"] != "0":
-                checked += p.get("need_ball", False) and f"{key}@{p['t']}" not in contacts
-                ck = f"{key}@{p['t']}"
-                if ck not in contacts:
-                    try:
-                        contacts[ck] = list(ball_contact(cfg, v, p))
-                    except Exception as e:                 # no ball model etc: keep the pose decision
-                        say(f"   ball check failed ({e}); keeping pose result")
-                        contacts[ck] = ["?", {}]
-                    json.dump(contacts, open(con_p, "w"))
-                kind, info = contacts[ck]
-                kind = "?" if kind == "?" else contact_kind(info)
-                if kind in ("smash", "block"):
-                    p["kind"] = kind
-                elif p.get("need_ball"):
-                    continue                               # standing hit without a hard ball: not a highlight
-                elif kind == "?" or (p["kind"] == "smash" and kind != "set"):
-                    pass                                   # ball not visible: trust the body pose (smash only)
-                else:
-                    why = "ball only set, not hit" if kind == "set" else "no ball contact on the block"
-                    say(f"   skip {p['kind']} at {p['t']:.1f}s: {why}")
-                    continue
-            keep.append(p)
-            if len(keep) >= int(s["PLAYS_PER_VIDEO"]):
-                break
-        keep.sort(key=lambda p: p["t"])
-        if not keep:
-            say("   no strong plays found")
-        if not only_list:                                  # re-scan: replace this video's old, unposted clips
-            for f in os.listdir(outdir):
-                if f.startswith(name + "_play_") and f.endswith((".mp4", ".jpg", ".json")):
-                    os.remove(os.path.join(outdir, f))
-        for i, p in enumerate(keep, 1):
-            out = os.path.join(outdir, f"{name}_play_{i:02d}_{p['kind']}.mp4")
-            mm, ss = divmod(p["t"], 60)
-            say(f"   {i:2d}. {p['kind']:5s} at {int(mm)}:{ss:04.1f}  score {p['score']:.2f}"
-                + ("" if only_list else f"  -> {os.path.basename(out)}"))
-            if not only_list:
-                cut(cfg, s, v, p, out)
-        if not only_list:
-            done[key] = {"plays": len(keep), "v": RULES}
-            json.dump(done, open(done_p, "w"), indent=2)
+            say(f"-- {os.path.splitext(os.path.basename(v))[0]}: already scanned ({done[key]['plays']} plays). --force to redo")
+        else:
+            todo.append(v)
+
+    n = min(max(1, int(s["PLAY_WORKERS"])), len(todo))
+    if n > 1:                                          # 2+ new videos: scan them at the same time
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor
+        say(f"{len(todo)} videos, scanning {n} at a time")
+        with ProcessPoolExecutor(max_workers=n, mp_context=mp.get_context("spawn")) as ex:
+            list(ex.map(_worker, [(v, only_list, force, n) for v in todo]))
+    else:
+        for v in todo:
+            scan_video(cfg, s, v, only_list, force)
     if not only_list and s["PLAY_GROUPS"] != "0":
         try:
             import play_groups                             # same person's plays -> plays/players/<folder>
