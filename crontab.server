@@ -3,8 +3,11 @@ PATH=/usr/local/bin:/usr/bin:/bin:/home/samba/.local/bin
 # Game day: every 30 min look at inputs/ -> cut rallies + best plays, upload the full
 # video to YouTube, then delete it from inputs/ once all three are done (daily.py)
 */30 * * * * /usr/bin/flock -n /tmp/volley_detect.lock @PY@ @REPO@/daily.py process >> @LOGS@/daily_cron.log 2>&1
-# Stories: the game day's 3 best plays (best 3 rallies), at least 90 min apart
+# Game-day Stories: the game day's 3 best plays (best 3 rallies), at least 90 min apart
 10 7-23 * * * @PY@ @REPO@/daily.py post-story >> @LOGS@/daily_cron.log 2>&1
+# Reel Stories: 2 h before each Reel, a Story of that Reel's best play (no play = no Story)
+0 6,9,12,15,18 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_reels.log 2>&1
+30 7,10,13,16,19 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_reels.log 2>&1
 # Instagram Reels: 10 a day (only rallies with a real play)
 0 8,11,14,17,20 * * * @PY@ @REPO@/ig_reels.py post-next >> @LOGS@/ig_reels.log 2>&1
 30 9,12,15,18,21 * * * @PY@ @REPO@/ig_reels.py post-next >> @LOGS@/ig_reels.log 2>&1

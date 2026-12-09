@@ -14,7 +14,8 @@ The image holds only the code and tools. Your videos and your secrets stay on th
 | When | What |
 |---|---|
 | Every 30 min | Game day: new videos in `inputs/` get rallies and best plays cut, the full video goes to YouTube, then the video is deleted from `inputs/` |
-| Every day, 7:10-23:10 | Stories: the day's 3 best plays, at least 90 minutes apart |
+| Every day, 7:10-23:10 | Game-day Stories: the day's 3 best plays, at least 90 minutes apart |
+| 2 h before each Reel, 6:00-19:30 | Reel Story: the best play of the Reel that is about to post (no smash, block, dive or dig = no Story) |
 | 10 a day, 8:00-21:30 | Instagram Reels (30 in 3 days) |
 | 10 a day, 8:15-21:45 | YouTube Shorts (30 in 3 days) |
 | 19:05 every day | Photo carousel of dives and smashes, posted only once every 3 days |
@@ -48,7 +49,7 @@ Open `http://<server-ip>:8088` on your phone. With no `UPLOAD_PASSWORD` in `ig_c
 |---|---|
 | Upload | Send game videos to `inputs/`, see each one's status, download one or all |
 | Controls | Run any step by hand and watch its output live |
-| Schedule | Today's progress (Reels, Shorts, Stories vs limits, carousel due date, pauses) and every scheduled job with its times and next run |
+| Schedule | Today's progress (Reels, Reel Stories, game-day Stories, Shorts vs limits, carousel due date, pauses) and every scheduled job with its times and next run |
 | Logs | The last lines of daily, Instagram, YouTube and cron logs |
 
 Controls buttons:

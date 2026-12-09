@@ -17,7 +17,8 @@ For each clip in outputs/inprogress (oldest first):
 
 Commands
   python3 ig_reels.py preview  [N]   build intro/cover/caption for next N clips, no posting
-  python3 ig_reels.py post-status    post one short Story per highlight of the next clip (clip stays in inprogress)
+  python3 ig_reels.py post-status    Reel Story: the next Reel's best real play (none = no Story; clip stays)
+  python3 ig_reels.py preview-status build that Story without posting
   python3 ig_reels.py post-animated     post the next AI-animated video from outputs/animated/inprogress
   python3 ig_reels.py post-play [N]   post the next best play(s) from outputs/plays/inprogress as Stories
   python3 ig_reels.py preview-play     build the next best-play Story without posting
@@ -1253,6 +1254,46 @@ def _publish_via_tunnel_once(cfg, meta):
 
 
 # ---------------------------------------------------------------- commands
+def next_reel(cfg, d, q=None, need_story=False):
+    """The rally the next post-next will use (skips rallies with no real play), as (clip, meta).
+    need_story: the first upcoming Reel whose Story is not up yet. Reel Stories post 2 h ahead and
+    Reels every 90 min, so this is usually the Reel after the next one; same order as post-next."""
+    for clip in (queue(cfg, d) if q is None else q)[:10 if need_story else 6]:
+        meta = build(cfg, d, clip)
+        if cfg.get("REEL_NEED_PLAY", "1") == "1" and meta.get("mode") == "original" and not meta.get("plays") \
+                and meta.get("plays") is not None:
+            mark_skipped(d, clip, "no real play")
+            log(d, f"Skipped {os.path.basename(clip)}: no smash, block, dive or saved dig "
+                   "(stays in inprogress for YouTube)")
+            continue
+        if need_story and meta.get("story_ids"):
+            continue
+        return clip, meta
+    return None, None
+
+
+def pending_reel_stories(cfg, d):
+    """Queued rallies whose Story is up but whose Reel is not posted yet."""
+    n = 0
+    for clip in queue(cfg, d)[:10]:
+        mp = os.path.join(d["work"], os.path.splitext(os.path.basename(clip))[0], "meta.json")
+        try:
+            n += bool(json.load(open(mp)).get("story_ids"))
+        except Exception:
+            pass
+    return n
+
+
+def reel_stories_today(d):
+    """Reel Stories (post-status) posted today."""
+    try:
+        h = json.load(open(os.path.join(d["work"], "history.json")))
+    except Exception:
+        return 0
+    today = dt.date.today().isoformat()
+    return sum(1 for t in h.get("reel_stories", []) if t[:10] == today)
+
+
 def cmd_post_next(cfg, d):
     lock = os.path.join(d["work"], ".lock")
     if os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 3600:
@@ -1269,17 +1310,7 @@ def cmd_post_next(cfg, d):
         q = queue(cfg, d)
         if not q:
             log(d, "Queue empty: no rally clips in inprogress."); return
-        meta = None
-        for clip in q[:6]:
-            meta = build(cfg, d, clip)
-            if cfg.get("REEL_NEED_PLAY", "1") == "1" and meta.get("mode") == "original" and not meta.get("plays") \
-                    and meta.get("plays") is not None:
-                mark_skipped(d, clip, "no real play")
-                log(d, f"Skipped {os.path.basename(clip)}: no smash, block, dive or saved dig "
-                       "(stays in inprogress for YouTube)")
-                meta = None
-                continue
-            break
+        clip, meta = next_reel(cfg, d, q)
         if meta is None:
             log(d, "No rally with a real play this time; nothing posted."); return
         log(d, f"Posting {os.path.basename(clip)}"
@@ -1434,6 +1465,14 @@ def post_stories(cfg, d, clip, meta, again=False):
         meta["story_ids"] = done; meta["story_id"] = sid
         json.dump(meta, open(meta_path, "w"), indent=2)
         log(d, f"   Story {i + 1}/{len(plays)} posted ({sid})")
+        try:
+            hp = os.path.join(d["work"], "history.json")
+            h = json.load(open(hp)) if os.path.exists(hp) else {}
+            h["reel_stories"] = (h.get("reel_stories", []) + [dt.datetime.now().isoformat(timespec="seconds")])[-60:]
+            with open(hp, "w") as f:
+                json.dump(h, f, indent=2)
+        except Exception:
+            pass
         if i < len(plays) - 1:
             time.sleep(30)
     return done
@@ -1860,17 +1899,33 @@ def cmd_post_animated(cfg, d):
     log(d, f"   Posted: {link or mid}  -> moved to animated/posted/")
 
 
+def cmd_preview_status(cfg, d):
+    """Build the Story for the next Reel without posting it."""
+    clip, meta = next_reel(cfg, d, need_story="--again" not in sys.argv)
+    if meta is None:
+        log(d, "No upcoming Reel without its Story yet; no Story."); return
+    plays = story_moments(cfg, d, clip, meta)
+    if not plays:
+        log(d, f"{os.path.basename(clip)}: no smash, block, dive or saved dig; no Story."); return
+    for i, p in enumerate(plays):
+        out = build_rally_story(cfg, d, clip, meta, p, i)
+        log(d, f"Story for {os.path.basename(clip)}: {p['kind']} at {p['t']:.1f}s -> {out}")
+
+
 def cmd_post_status(cfg, d):
     """Post only the teaser Story for the next queued clip. Nothing is moved."""
     if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
     if is_paused(d):
         return
-    q = queue(cfg, d)
-    if not q:
+    limit = int(cfg["POSTS_PER_DAY"])
+    if posted_today(d) + pending_reel_stories(cfg, d) >= limit and "--again" not in sys.argv:
+        log(d, f"Today's {limit} Reels already have their Stories; no Reel Story."); return
+    if not queue(cfg, d):
         log(d, "Queue empty: no rally clips in inprogress."); return
-    clip = q[0]
-    meta = build(cfg, d, clip)
+    clip, meta = next_reel(cfg, d, need_story="--again" not in sys.argv)
+    if meta is None:
+        log(d, "No upcoming Reel without its Story yet; no Story."); return
     again = "--again" in sys.argv
     peaks = story_moments(cfg, d, clip, meta)
     if not peaks:
@@ -2016,6 +2071,8 @@ def main():
         cmd_post_carousel(cfg, d)
     elif cmd == "post-status":
         cmd_post_status(cfg, d)
+    elif cmd == "preview-status":
+        cmd_preview_status(cfg, d)
     elif cmd == "post-next":
         cmd_post_next(cfg, d)
     elif cmd == "preview":

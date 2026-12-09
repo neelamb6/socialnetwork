@@ -106,13 +106,15 @@ ACTIONS = {
     "check":            ("Check", "Tools and config", "ffmpeg, cloudflared, detector, config files, folders", ["make", "-s", "-C", HERE, "check", f"OUTPUTS={OUT}", f"INPUTS={INPUTS}"], None, False),
     "preview-reel":     ("Preview (posts nothing)", "Next Reel", "builds the next Reel + cover + caption", _sh("ig_reels.py", "preview", "1"), "ig", False),
     "preview-story":    ("Preview (posts nothing)", "Next game-day Story", "builds the next of today's best-play Stories", _sh("daily.py", "preview-story"), "ig", False),
+    "preview-status":   ("Preview (posts nothing)", "Next Reel Story", "Story of the next Reel that has no Story yet", _sh("ig_reels.py", "preview-status"), "ig", False),
     "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), "ig", False),
     "preview-short":    ("Preview (posts nothing)", "Next YouTube Short", "builds the vertical Short", _sh("yt_posts.py", "preview-short"), "yt", False),
     "day":              ("Process", "Run game day now", "rallies + best plays for new inputs, YouTube video, delete finished inputs", _sh("daily.py", "process"), "detect", True),
     "detect":           ("Process", "Cut rallies only", "new videos in inputs -> rally clips in inprogress", ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh")], "detect", False),
     "plays":            ("Process", "Cut best plays only", "smash / block / dive clips from new inputs", _sh("best_plays.py"), "detect", False),
     "post-reel":        ("Post now", "Post a Reel", "next rally with a real play (counts toward 10/day)", _sh("ig_reels.py", "post-next"), "ig", True),
-    "post-story":       ("Post now", "Post a Story", "next of today's 3 best plays (skips the 90 min wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
+    "post-status":      ("Post now", "Post a Reel Story", "best play of the next Reel that has no Story yet", _sh("ig_reels.py", "post-status"), "ig", True),
+    "post-story":       ("Post now", "Post a game-day Story", "next of today's 3 best plays (skips the 90 min wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
     "post-carousel":    ("Post now", "Post the carousel", "dive/smash photo post now (ignores the every-3-days rule)", _sh("ig_reels.py", "post-carousel"), "ig", True),
     "post-short":       ("Post now", "Post a YouTube Short", "next rally as a Short (counts toward 10/day)", _sh("yt_posts.py", "post-short"), "yt", True),
     "post-video":       ("Post now", "Upload a full video", "next full game video from inputs to YouTube", _sh("yt_posts.py", "post-video"), "yt", True),
@@ -223,7 +225,8 @@ def tail(path, n=150):
 # ---------------------------------------------------------------- schedule (Schedule tab)
 JOB_NAMES = [   # (text in the cron command, label, what it does)
     ("daily.py process", "Game day", "new videos in inputs: rallies + best plays, full video to YouTube, then delete it"),
-    ("daily.py post-story", "Instagram Story", "the game day's 3 best plays, at least 90 min apart"),
+    ("daily.py post-story", "Game-day Story", "the game day's 3 best plays, at least 90 min apart"),
+    ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally with a real play"),
     ("post-carousel", "Photo carousel", "dives + smashes, posts once every 3 days"),
     ("yt_posts.py post-short", "YouTube Short", "next rally as a vertical Short"),
@@ -321,6 +324,8 @@ def progress():
         n = ig.posted_today(d)
         q = len([f for f in os.listdir(d["inprogress"]) if cfg["CLIP_PATTERN"] in f and f.lower().endswith(VIDEO_EXT)])
         out.append({"name": "Reels today", "value": f"{n} / {cfg['POSTS_PER_DAY']}", "note": f"{q} rally clips waiting"})
+        out.append({"name": "Reel Stories today", "value": str(ig.reel_stories_today(d)),
+                    "note": "one per Reel with a smash, block, dive or dig"})
         try:
             last = json.load(open(os.path.join(d["work"], "history.json"))).get("last_carousel", "")
         except Exception:
@@ -344,12 +349,12 @@ def progress():
         posted = sum(len(dd.get("posted", [])) for day, dd in idx.get("days", {}).items() if day == today)
         best = sum(len([r for r in dd.get("ranked", []) if r.get("play")][:3]) for day, dd in idx.get("days", {}).items()
                    if day == today)
-        out.append({"name": "Stories today", "value": f"{posted} / {best or 3}",
+        out.append({"name": "Game-day Stories today", "value": f"{posted} / {best or 3}",
                     "note": "best plays of today's games" if best else "no game today yet"})
         waiting = [f for f, v in idx.get("videos", {}).items() if not v.get("deleted")]
         out.append({"name": "Game videos", "value": str(len(waiting)), "note": "in inputs, not finished yet"})
     except Exception:
-        out.append({"name": "Stories today", "value": "0", "note": "no game day yet"})
+        out.append({"name": "Game-day Stories today", "value": "0", "note": "no game day yet"})
     try:
         import yt_posts as yt
         ycfg = yt.load_cfg(); yd = yt.dirs(ycfg); h = yt.history(yd)
