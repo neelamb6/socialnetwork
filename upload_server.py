@@ -220,6 +220,147 @@ def tail(path, n=150):
         return b"\n".join(f.read().splitlines()[-n:]).decode(errors="replace")
 
 
+# ---------------------------------------------------------------- schedule (Schedule tab)
+JOB_NAMES = [   # (text in the cron command, label, what it does)
+    ("daily.py process", "Game day", "new videos in inputs: rallies + best plays, full video to YouTube, then delete it"),
+    ("daily.py post-story", "Instagram Story", "the game day's 3 best plays, at least 90 min apart"),
+    ("ig_reels.py post-next", "Instagram Reel", "next rally with a real play"),
+    ("post-carousel", "Photo carousel", "dives + smashes, posts once every 3 days"),
+    ("yt_posts.py post-short", "YouTube Short", "next rally as a vertical Short"),
+    ("yt_posts.py post-video", "YouTube video", "next full game video"),
+    ("upload_server.py", "This page", "restarted if it stops"),
+]
+
+
+def _cron_file():
+    for f in (os.path.join(HERE, "docker", "crontab"), os.path.join(HERE, "crontab.server")):
+        if os.path.exists(f) and (f.endswith("docker/crontab") == os.path.exists("/.dockerenv")):
+            return f
+    return os.path.join(HERE, "crontab.server")
+
+
+def _field(spec, lo, hi):
+    vals = set()
+    for part in spec.split(","):
+        rng, _, step = part.partition("/")
+        step = int(step or 1)
+        a, b = (lo, hi) if rng == "*" else (int(rng.split("-")[0]), int(rng.split("-")[-1]))
+        vals.update(range(a, b + 1, step))
+    return vals
+
+
+def _next_runs(fields, n=1, start=None):
+    m, h, dom, mon, dow = fields
+    M, Hh, D, Mo = _field(m, 0, 59), _field(h, 0, 23), _field(dom, 1, 31), _field(mon, 1, 12)
+    W = {x % 7 for x in _field(dow, 0, 7)}
+    t = (start or dt.datetime.now()).replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
+    out, end = [], t + dt.timedelta(days=8)
+    while t < end and len(out) < n:
+        if t.month in Mo and t.day in D and (t.isoweekday() % 7) in W and t.hour in Hh:
+            if t.minute in M:
+                out.append(t)
+            t += dt.timedelta(minutes=1)
+        else:
+            t = t.replace(minute=0) + dt.timedelta(hours=1)
+    return out
+
+
+def schedule():
+    f = _cron_file()
+    jobs = {}
+    for line in open(f) if os.path.exists(f) else []:
+        line = line.strip()
+        if not line or line.startswith("#") or re.match(r"^[A-Za-z_]+=", line):
+            continue
+        if line.startswith("@reboot"):
+            continue
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        name = next(((lab, what) for key, lab, what in JOB_NAMES if key in parts[5]), None)
+        if not name:
+            continue
+        j = jobs.setdefault(name[0], {"name": name[0], "what": name[1], "lines": [], "times": [], "next": None})
+        j["lines"].append(" ".join(parts[:5]))
+        today = dt.datetime.now().replace(hour=0, minute=0) - dt.timedelta(minutes=1)
+        j["times"] += [t for t in _next_runs(parts[:5], 300, today) if t.date() == dt.date.today()]
+        nx = _next_runs(parts[:5])
+        if nx and (j["next"] is None or nx[0] < j["next"]):
+            j["next"] = nx[0]
+    now = dt.datetime.now()
+    res = []
+    for j in jobs.values():
+        ts = sorted(j["times"])
+        every = None
+        gaps = {int((b - a).total_seconds() // 60) for a, b in zip(ts, ts[1:])}
+        if len(ts) > 6 and len(gaps) == 1:                 # evenly spaced checks: say it short
+            g = gaps.pop()
+            step = ("every hour" if g == 60 else f"every {g} min" if g < 60 else
+                    f"every {g // 60} h" + (f" {g % 60} min" if g % 60 else ""))
+            every = f"{step}, all day" if len(ts) * g >= 1380 else \
+                f"{step}, {ts[0].strftime('%-I:%M %p')} - {ts[-1].strftime('%-I:%M %p')}"
+        res.append({"name": j["name"], "what": j["what"],
+                    "today": every or ", ".join(t.strftime("%-I:%M %p") for t in ts) or "not today",
+                    "runs_today": len(ts), "left_today": sum(1 for t in ts if t > now),
+                    "next": j["next"].strftime("%a %-I:%M %p") if j["next"] else "-",
+                    "in": _ago(j["next"] - now) if j["next"] else ""})
+    return {"file": os.path.relpath(f, HERE), "tz": time.strftime("%Z"), "now": now.strftime("%a %b %-d, %-I:%M %p"),
+            "jobs": res, "progress": progress()}
+
+
+def _ago(td):
+    m = int(td.total_seconds() // 60)
+    return f"in {m} min" if m < 60 else f"in {m // 60} h {m % 60:02d} min"
+
+
+def progress():
+    """Posted today vs daily limits, queues, carousel due date, pauses."""
+    out = []
+    try:
+        cfg = ig.load_config(); d = ig.dirs(cfg)
+        n = ig.posted_today(d)
+        q = len([f for f in os.listdir(d["inprogress"]) if cfg["CLIP_PATTERN"] in f and f.lower().endswith(VIDEO_EXT)])
+        out.append({"name": "Reels today", "value": f"{n} / {cfg['POSTS_PER_DAY']}", "note": f"{q} rally clips waiting"})
+        try:
+            last = json.load(open(os.path.join(d["work"], "history.json"))).get("last_carousel", "")
+        except Exception:
+            last = ""
+        every = int(cfg.get("CAROUSEL_EVERY_DAYS", "3"))
+        if last:
+            due = dt.date.fromisoformat(last[:10]) + dt.timedelta(days=every)
+            out.append({"name": "Carousel", "value": "due today" if due <= dt.date.today() else f"next {due:%a %b %-d}",
+                        "note": f"last {last[:10]}"})
+        else:
+            out.append({"name": "Carousel", "value": "due today", "note": "none posted yet"})
+        for f, why in ((".paused", "PAUSED after a Meta access error (Controls > Resume Instagram)"),
+                       (".backoff", "waiting out an Instagram rate limit (about 1 hour)")):
+            if os.path.exists(os.path.join(d["work"], f)):
+                out.append({"name": "Instagram", "value": "paused", "note": why, "warn": True})
+    except Exception as e:
+        out.append({"name": "Instagram", "value": "?", "note": str(e)[:120]})
+    try:
+        idx = json.load(open(os.path.join(OUT, ".daily", "index.json")))
+        today = dt.date.today().isoformat()
+        posted = sum(len(dd.get("posted", [])) for day, dd in idx.get("days", {}).items() if day == today)
+        best = sum(len([r for r in dd.get("ranked", []) if r.get("play")][:3]) for day, dd in idx.get("days", {}).items()
+                   if day == today)
+        out.append({"name": "Stories today", "value": f"{posted} / {best or 3}",
+                    "note": "best plays of today's games" if best else "no game today yet"})
+        waiting = [f for f, v in idx.get("videos", {}).items() if not v.get("deleted")]
+        out.append({"name": "Game videos", "value": str(len(waiting)), "note": "in inputs, not finished yet"})
+    except Exception:
+        out.append({"name": "Stories today", "value": "0", "note": "no game day yet"})
+    try:
+        import yt_posts as yt
+        ycfg = yt.load_cfg(); yd = yt.dirs(ycfg); h = yt.history(yd)
+        out.append({"name": "Shorts today", "value": f"{yt.today_count(h, 'shorts')} / {ycfg['YT_SHORTS_PER_DAY']}",
+                    "note": "YouTube"})
+        out.append({"name": "YouTube videos today", "value": str(yt.today_count(h, "videos")), "note": "full games"})
+    except Exception as e:
+        out.append({"name": "YouTube", "value": "?", "note": str(e)[:120]})
+    return out
+
+
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Volleyball</title>
@@ -258,11 +399,15 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  .media{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
  .media div{position:relative}.media img,.media video{width:100%;border-radius:8px;background:#000}
  .media .x{position:absolute;top:4px;right:4px;background:#b3261e;color:#fff;border:0;border-radius:12px;padding:3px 8px;font-size:12px}
+ .big{font-size:18px;font-weight:700;color:#12355b;white-space:nowrap}
+ .warn .big,.warn .name{color:#b3261e}
+ .times{color:#445;font-size:13px;margin-top:4px;line-height:1.5}
+ .nx{text-align:right;white-space:nowrap}.nx b{display:block;color:#12355b}
  select{width:100%;padding:10px;font-size:16px;border-radius:8px;border:1px solid #ccd}
 </style></head><body>
 <header>Volleyball</header>
 <nav id="nav" style="display:none"><button type="button" id="t-up" class="on" data-tab="up">Upload</button>
- <button type="button" id="t-ctl" data-tab="ctl">Controls</button><button type="button" id="t-log" data-tab="log">Logs</button></nav>
+ <button type="button" id="t-ctl" data-tab="ctl">Controls</button><button type="button" id="t-sch" data-tab="sch">Schedule</button><button type="button" id="t-log" data-tab="log">Logs</button></nav>
 <div id="err" style="display:none;background:#fde2e0;color:#b3261e;padding:10px 14px;font-size:14px"></div><main>
 <div class="card" id="login" style="display:none"><h2>Password</h2>
  <input type="password" id="pw" placeholder="Upload password" autocomplete="current-password">
@@ -273,6 +418,10 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   <div><span class="pill" id="jobst"></span> <span class="meta" id="jobmeta"></span></div>
   <pre id="jobout"></pre><div class="media" id="jobmedia"></div></div>
  <div class="card"><h2>Recent runs</h2><div id="jobs" class="meta">None yet.</div></div>
+</div>
+<div id="sch" style="display:none">
+ <div class="card"><h2>Today</h2><div id="prog" class="meta">Loading...</div></div>
+ <div class="card"><h2>Schedule</h2><div class="meta" id="schnow"></div><div id="schjobs"></div></div>
 </div>
 <div id="logs" style="display:none"><div class="card"><h2>Logs</h2>
  <select id="logname" onchange="loadLog()"></select>
@@ -295,15 +444,29 @@ let pw=localStorage.getItem('pw')||'';
 const $=id=>document.getElementById(id);
 
 let curTab='up', jobTimer=null, ACTS=null;
-const HASH={up:'',ctl:'#controls',log:'#logs'};
+const HASH={up:'',ctl:'#controls',sch:'#schedule',log:'#logs'}, TABS=['up','ctl','sch','log'];
 function oops(m){ $('err').style.display=''; $('err').textContent='Page error: '+m; }
 window.addEventListener('error', e=>oops(e.message+' (line '+e.lineno+')'));
 window.addEventListener('unhandledrejection', e=>oops(String(e.reason)));
-function showTab(t){ curTab=t; ['up','ctl','log'].forEach(x=>$('t-'+x).className=x==t?'on':'');
+function showTab(t){ curTab=t; TABS.forEach(x=>$('t-'+x).className=x==t?'on':'');
   $('app').style.display=t=='up'?'':'none'; $('ctl').style.display=t=='ctl'?'':'none';
-  $('logs').style.display=t=='log'?'':'none';
+  $('logs').style.display=t=='log'?'':'none'; $('sch').style.display=t=='sch'?'':'none';
+  if(t=='sch')loadSch().catch(e=>oops(e));
   if(t=='ctl')loadActs().catch(e=>oops(e)); if(t=='log')loadLog().catch(e=>oops(e)); }
-function tabFromHash(){ return location.hash=='#controls'?'ctl':location.hash=='#logs'?'log':'up'; }
+function tabFromHash(){ return {'#controls':'ctl','#schedule':'sch','#logs':'log'}[location.hash]||'up'; }
+let schTimer=null;
+async function loadSch(){
+  clearTimeout(schTimer);
+  const r=await fetch('/api/schedule',H()); if(!r.ok){oops(await r.text());return}
+  const j=await r.json();
+  $('prog').innerHTML=j.progress.map(p=>`<div class="row${p.warn?' warn':''}"><div><div class="name">${p.name}</div>
+    <div class="meta">${p.note}</div></div><div class="big">${p.value}</div></div>`).join('');
+  $('schnow').textContent='Now: '+j.now+' ('+j.tz+') · from '+j.file;
+  $('schjobs').innerHTML=j.jobs.map(x=>`<div class="row"><div style="flex:1"><div class="name">${x.name}</div>
+    <div class="meta">${x.what}</div><div class="times">Today: ${x.today}${x.runs_today>1&&x.runs_today<=12?` (${x.left_today} left)`:''}</div></div>
+    <div class="nx"><span class="meta">next</span><b>${x.next}</b><span class="meta">${x.in}</span></div></div>`).join('')||'No jobs found.';
+  if(curTab=='sch') schTimer=setTimeout(()=>loadSch().catch(()=>{}),30000);
+}
 document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',ev=>{
   ev.preventDefault(); const t=b.dataset.tab;
   if(history.replaceState) history.replaceState(null,'',location.pathname+location.search+HASH[t]);
@@ -353,7 +516,7 @@ async function loadLog(){ const n=$('logname').value||'daily.log';
   const t=await (await fetch('/api/log?name='+encodeURIComponent($('logname').value||n),H())).text();
   $('logout').textContent=t; $('logout').scrollTop=1e9; }
 function show(){ $('nav').style.display='flex';$('login').style.display='none';showTab(tabFromHash());load(); }
-function needPw(){ ['app','ctl','logs','nav'].forEach(x=>$(x).style.display='none'); $('login').style.display=''; }
+function needPw(){ ['app','ctl','sch','logs','nav'].forEach(x=>$(x).style.display='none'); $('login').style.display=''; }
 function savePw(){ pw=$('pw').value; localStorage.setItem('pw',pw); show(); }
 function size(b){ return b>1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(0)+' MB'; }
 async function load(){
@@ -462,6 +625,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/actions":
             return self._json({"actions": [{"id": k, "group": a[0], "label": a[1], "desc": a[2], "posts": a[5]}
                                            for k, a in ACTIONS.items()], "logs": LOGS})
+        if path == "/api/schedule":
+            return self._json(schedule())
         if path == "/api/jobs":
             return self._json({"jobs": [job_info(j, False) for j in sorted(JOBS.values(), key=lambda j: -j["start"])]})
         if path == "/api/job":

@@ -48,6 +48,7 @@ Open `http://<server-ip>:8088` on your phone. With no `UPLOAD_PASSWORD` in `ig_c
 |---|---|
 | Upload | Send game videos to `inputs/`, see each one's status, download one or all |
 | Controls | Run any step by hand and watch its output live |
+| Schedule | Today's progress (Reels, Shorts, Stories vs limits, carousel due date, pauses) and every scheduled job with its times and next run |
 | Logs | The last lines of daily, Instagram, YouTube and cron logs |
 
 Controls buttons:
