@@ -224,7 +224,7 @@ def tail(path, n=150):
 
 # ---------------------------------------------------------------- schedule (Schedule tab)
 JOB_NAMES = [   # (text in the cron command, label, what it does)
-    ("daily.py process", "Game day", "new videos in inputs: rallies + best plays, full video to YouTube, then delete it"),
+    ("daily.py process", "Cut rallies + plays", "game day: new videos in inputs -> rally clips (Reels/Shorts) + best plays (Stories/carousel), full video to YouTube, then delete it"),
     ("daily.py post-story", "Game-day Story", "the game day's 3 best plays, at least 90 min apart"),
     ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally with a real play"),
