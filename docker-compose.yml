@@ -1,0 +1,50 @@
+# Volleyball pipeline as Docker containers.
+#   scheduler  - runs everything on the schedule in docker/crontab
+#   upload     - phone upload / download page on http://<server-ip>:8088
+#   cli        - one-off commands:  ./dock make ig-status   (see ./dock help)
+#
+# Paths (override in .env, see docker.env.example):
+#   ARTIFACTS   host folder that holds volleyball/{inputs,outputs}
+#   CONFIG      host folder with ig_config.env, yt_config.env, client_secret.json, yt_token.json
+x-volley: &volley
+  image: volleyball-socialnetwork:latest
+  build:
+    context: .
+    args:
+      POSE: ${POSE:-1}
+  user: "${PUID:-1000}:${PGID:-1000}"
+  environment:
+    TZ: ${TZ:-America/Phoenix}
+    CONFIG_DIR: /config
+    # fixed paths inside the container (win over any OUTPUTS_DIR in ig_config.env)
+    OUTPUTS_DIR: /app/artifacts/volleyball/outputs
+    OUTPUTS_ROOT: /app/artifacts/volleyball/outputs
+    INPUT_DIR: /app/artifacts/volleyball/inputs
+    INPUTS_DIR: /app/artifacts/volleyball/inputs
+    VOLLEY_ROOT: /app/artifacts/volleyball
+    LOCKDIR: /app/artifacts/volleyball/outputs/.locks
+  volumes:
+    - ${ARTIFACTS:-/home/samba/Documents/tools/artifacts}:/app/artifacts
+    - ${CONFIG:-.}:/config
+  init: true
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  scheduler:
+    <<: *volley
+    command: scheduler
+    restart: unless-stopped
+
+  upload:
+    <<: *volley
+    command: upload
+    restart: unless-stopped
+    ports:
+      - "${UPLOAD_PORT:-8088}:8088"
+
+  cli:
+    <<: *volley
+    profiles: ["cli"]
+    command: help

@@ -331,7 +331,7 @@ def ball_model():
         cwd = os.getcwd()
         os.chdir(HERE)                                  # model file (~19 MB) downloads next to the script once
         try:
-            _BALL = YOLO("yolo11s.pt")
+            _BALL = YOLO(ig.yolo_model("yolo11s.pt"))
         finally:
             os.chdir(cwd)
     return _BALL

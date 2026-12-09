@@ -53,7 +53,17 @@ def _ssl_ctx():
 SSL_CTX = _ssl_ctx()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_FILE = os.path.join(HERE, "ig_config.env")
+# CONFIG_DIR: where ig_config.env / yt_config.env / yt_token.json live (Docker mounts it at /config)
+CONF_DIR = os.environ.get("CONFIG_DIR") or HERE
+CONFIG_FILE = os.path.join(CONF_DIR, "ig_config.env")
+
+
+def yolo_model(name):
+    """YOLO weights: baked into the Docker image (YOLO_DIR), else next to the script, else downloaded."""
+    for d in (os.environ.get("YOLO_DIR"), HERE):
+        if d and os.path.exists(os.path.join(d, name)):
+            return os.path.join(d, name)
+    return name
 
 DEFAULTS = {
     "IG_USER_ID": "",
@@ -1463,7 +1473,7 @@ def pose_model():
         cwd = os.getcwd()
         os.chdir(HERE)                       # model file (~19 MB) downloads next to the script once
         try:
-            _POSE = YOLO("yolo11s-pose.pt")
+            _POSE = YOLO(yolo_model("yolo11s-pose.pt"))
         finally:
             os.chdir(cwd)
     return _POSE

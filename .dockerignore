@@ -1,0 +1,12 @@
+.git
+__pycache__
+*.pyc
+ig_config.env
+yt_config.env
+yt_token.json
+client_secret.json
+.env
+*.pt
+*.mov
+*.MOV
+*.mp4

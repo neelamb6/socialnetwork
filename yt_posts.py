@@ -28,13 +28,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ig_reels as ig  # shared helpers: ffmpeg/probe, action finder, titles, SSL
 
-CONFIG_FILE = os.path.join(HERE, "yt_config.env")
-TOKEN_FILE = os.path.join(HERE, "yt_token.json")
+CONFIG_FILE = os.path.join(ig.CONF_DIR, "yt_config.env")
+TOKEN_FILE = os.path.join(ig.CONF_DIR, "yt_token.json")
 SCOPES = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly"
 PLIST = os.path.expanduser("~/Library/LaunchAgents/com.volley.ytposts.plist")
 
 DEFAULTS = {
-    "YT_CLIENT_SECRET": os.path.join(HERE, "client_secret.json"),
+    "YT_CLIENT_SECRET": os.path.join(ig.CONF_DIR, "client_secret.json"),
     "OUTPUTS_DIR": "",                 # empty = same as the Instagram script
     "INPUTS_DIR": "",                  # empty = <OUTPUTS_DIR>/../inputs
     "YT_PRIVACY": "public",            # public | unlisted | private
@@ -111,7 +111,7 @@ def today_count(h, kind):
 
 # ---------------------------------------------------------------- OAuth (installed app)
 def client(cfg):
-    p = cfg["YT_CLIENT_SECRET"] if os.path.isabs(cfg["YT_CLIENT_SECRET"]) else os.path.join(HERE, cfg["YT_CLIENT_SECRET"])
+    p = cfg["YT_CLIENT_SECRET"] if os.path.isabs(cfg["YT_CLIENT_SECRET"]) else os.path.join(ig.CONF_DIR, cfg["YT_CLIENT_SECRET"])
     if not os.path.exists(p):
         sys.exit(f"Missing {p}\nDownload your OAuth 'Desktop app' client JSON from Google Cloud and save it there.")
     j = json.load(open(p))
@@ -141,7 +141,8 @@ def cmd_auth(cfg):
         def log_message(self, *a):
             pass
 
-    srv = http.server.HTTPServer(("127.0.0.1", int(os.environ.get("YT_AUTH_PORT", "0"))), H)
+    # Docker: listen on 0.0.0.0 inside the container (YT_AUTH_BIND), Google still redirects to 127.0.0.1
+    srv = http.server.HTTPServer((os.environ.get("YT_AUTH_BIND", "127.0.0.1"), int(os.environ.get("YT_AUTH_PORT", "0"))), H)
     redirect = f"http://127.0.0.1:{srv.server_port}"
     url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
         "client_id": c["client_id"], "redirect_uri": redirect, "response_type": "code",

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# ./dock <command>  - run one command in the Docker image (same folders as the scheduler)
+#   ./dock make ig-status        ./dock make ig-reel       ./dock make day
+#   ./dock make yt-short         ./dock make ig-carousel   ./dock shell
+#   ./dock yt-auth               (Google sign-in; from laptop first: ssh -L 8765:127.0.0.1:8765 <server>)
+cd "$(dirname "$0")"
+case "${1:-help}" in
+  yt-auth)
+    exec docker compose run --rm -p 127.0.0.1:8765:8765 -e YT_AUTH_PORT=8765 -e YT_AUTH_BIND=0.0.0.0 \
+         cli python3 yt_posts.py auth ;;
+  *)
+    exec docker compose run --rm cli "$@" ;;
+esac

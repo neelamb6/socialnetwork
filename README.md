@@ -1,5 +1,7 @@
 # socialnetwork - volleyball highlights to Instagram and YouTube
 
+> Docker: run everything as containers instead of cron. See [DOCKER.md](DOCKER.md) (`make docker-up`).
+
 Turns long phone recordings of volleyball games into rally clips, then posts them
 to Instagram (Reels, Stories, carousels) and YouTube (videos and Shorts).
 Everything runs locally with Python 3 and ffmpeg. No AI service is needed.

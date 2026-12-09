@@ -13,8 +13,11 @@ LOGS       := $(OUTPUTS)/logs
 PY         ?= $(shell command -v python3)
 # flock (Linux) stops two detector/plays runs overlapping; macOS has none, so run without it
 FLOCK      := $(shell command -v flock)
-LOCK_WAIT  := $(if $(FLOCK),$(FLOCK) -w 7200 /tmp/volley_detect.lock,)
-LOCK_SKIP  := $(if $(FLOCK),$(FLOCK) -n /tmp/volley_detect.lock,)
+LOCKDIR    ?= /tmp
+LOCK_WAIT  := $(if $(FLOCK),$(FLOCK) -w 7200 $(LOCKDIR)/$(if $(filter /tmp,$(LOCKDIR)),volley_,)detect.lock,)
+LOCK_SKIP  := $(if $(FLOCK),$(FLOCK) -n $(LOCKDIR)/$(if $(filter /tmp,$(LOCKDIR)),volley_,)detect.lock,)
+# where ig_config.env / yt_config.env / tokens live (Docker: /config)
+CONF       ?= $(or $(CONFIG_DIR),$(REPO))
 IG         := $(PY) $(REPO)/ig_reels.py
 YT         := $(PY) $(REPO)/yt_posts.py
 MIN_RALLY  ?= 10
@@ -32,7 +35,8 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
         ig-carousel-preview ig-carousel ig-animated ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
-        cron-show cron-install cron-remove update day day-story day-status upload-server
+        cron-show cron-install cron-remove update day day-story day-status upload-server \
+        docker-build docker-up docker-down docker-restart docker-logs docker-ps docker-check
 
 help: ## list all commands
 	@awk 'BEGIN{FS=":.*## "} /^##@/{printf "\n\033[1m%s\033[0m\n",substr($$0,5)} /^[a-zA-Z_-]+:.*## /{printf "  make %-20s %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -53,7 +57,7 @@ check: ## check tools, folders and config files
 	@$(PY) -c "import numpy" 2>/dev/null && echo "numpy         ok" || echo "numpy         MISSING"
 	@$(PY) -c "import PIL"   2>/dev/null && echo "pillow        ok" || echo "pillow        MISSING"
 	@$(PY) -c "import ultralytics" 2>/dev/null && echo "ultralytics   ok" || echo "ultralytics   missing (only for carousels)"
-	@for f in ig_config.env yt_config.env client_secret.json yt_token.json; do printf "%-20s" $$f; [ -f $(REPO)/$$f ] && echo found || echo missing; done
+	@for f in ig_config.env yt_config.env client_secret.json yt_token.json; do printf "%-20s" $$f; [ -f $(CONF)/$$f ] && echo found || echo missing; done
 	@for d in $(INPUTS) $(OUTPUTS)/inprogress $(OUTPUTS)/posted; do printf "%-6s %s\n" "$$( [ -d $$d ] && echo ok || echo MISSING)" $$d; done
 
 update: ## git pull the latest scripts
@@ -176,3 +180,27 @@ cron-install: ## install crontab.server (replaces old volleyball lines, keeps ot
 
 cron-remove: ## remove only the volleyball cron entries
 	@crontab -l 2>/dev/null | sed '/# >>> volleyball >>>/,/# <<< volleyball <<</d' | crontab - && echo "Removed volleyball cron entries"
+
+##@ Docker  (instead of cron: everything runs in containers, see DOCKER.md)
+docker-build: ## build the image (POSE=0 for a small image without play detection)
+	docker compose build
+
+docker-up: ## start scheduler + upload page (removes the old host cron lines first)
+	@crontab -l 2>/dev/null | grep -q '>>> volleyball >>>' && { echo "Removing old host cron jobs so nothing posts twice"; $(MAKE) --no-print-directory cron-remove; } || true
+	docker compose up -d --build scheduler upload
+	@docker compose ps
+
+docker-down: ## stop the containers
+	docker compose down
+
+docker-restart: ## restart after editing docker/crontab or config files
+	docker compose up -d --build --force-recreate scheduler upload
+
+docker-logs: ## follow scheduler + upload output (Ctrl-C to stop)
+	docker compose logs -f --tail 100 scheduler upload
+
+docker-ps: ## are the containers running?
+	docker compose ps
+
+docker-check: ## tools, folders and config files as the container sees them
+	./dock make check
