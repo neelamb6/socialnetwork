@@ -46,8 +46,12 @@ def conf(key, default=""):
         return v
     if os.path.exists(ig.CONFIG_FILE):
         for line in open(ig.CONFIG_FILE):
-            if line.strip().startswith(key + "="):
-                return line.split("=", 1)[1].strip().strip('"\'')
+            line = line.strip()
+            if line.startswith("export "):
+                line = line[7:].strip()
+            k, _, v = line.partition("=")
+            if k.strip() == key and not line.startswith("#"):
+                return v.strip().strip('"\'')
     return default
 
 
@@ -560,7 +564,17 @@ class H(BaseHTTPRequestHandler):
 
 def main():
     if not PASSWORD:
-        sys.exit(f"Set UPLOAD_PASSWORD=... in {ig.CONFIG_FILE} first (anyone on the network could upload otherwise).")
+        f = ig.CONFIG_FILE
+        if not os.path.exists(f):
+            why = f"{f} not found (Docker: CONFIG in .env must be the folder that holds ig_config.env)"
+        elif not os.access(f, os.R_OK):
+            why = f"{f} exists but this user (uid {os.getuid()}) can't read it (Docker: set PUID/PGID in .env to `id -u` / `id -g`)"
+        else:
+            keys = [l.split("=", 1)[0].strip() for l in open(f) if "=" in l and not l.strip().startswith("#")]
+            why = (f"{f} is readable ({len(keys)} settings: {', '.join(k for k in keys if 'TOKEN' not in k)}) "
+                   f"but has no UPLOAD_PASSWORD= line")
+        sys.exit(f"Upload page not started: {why}.\nAdd a line  UPLOAD_PASSWORD=something-long  to ig_config.env "
+                 f"(anyone on the network could upload otherwise).")
     os.makedirs(INPUTS, exist_ok=True)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     print(f"Upload page: http://<this-server-ip>:{PORT}   (inputs: {INPUTS})", flush=True)
