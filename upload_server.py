@@ -242,8 +242,9 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  .ok{color:#137333}.err{color:#b3261e}
  a.dl{color:#1f6feb;font-weight:600;text-decoration:none;white-space:nowrap}
  nav{display:flex;background:#0d2846;position:sticky;top:0;z-index:2}
- nav a{flex:1;text-align:center;color:#b9c7da;padding:12px 0;text-decoration:none;font-weight:600}
- nav a.on{color:#fff;box-shadow:inset 0 -3px #4c9aff}
+ nav button{flex:1;text-align:center;color:#b9c7da;padding:12px 0;font:600 16px -apple-system,system-ui,sans-serif;
+   background:none;border:0;cursor:pointer;-webkit-appearance:none}
+ nav button.on{color:#fff;box-shadow:inset 0 -3px #4c9aff}
  .acts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
  .act{background:#e8eef7;color:#12355b;border:0;border-radius:10px;padding:12px 10px;text-align:left;font-size:15px;font-weight:600}
  .act small{display:block;font-weight:400;color:#556;font-size:12px;margin-top:3px}
@@ -260,8 +261,9 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  select{width:100%;padding:10px;font-size:16px;border-radius:8px;border:1px solid #ccd}
 </style></head><body>
 <header>Volleyball</header>
-<nav id="nav" style="display:none"><a href="#" id="t-up" class="on" onclick="tab('up')">Upload</a>
- <a href="#" id="t-ctl" onclick="tab('ctl')">Controls</a><a href="#" id="t-log" onclick="tab('log')">Logs</a></nav><main>
+<nav id="nav" style="display:none"><button type="button" id="t-up" class="on" data-tab="up">Upload</button>
+ <button type="button" id="t-ctl" data-tab="ctl">Controls</button><button type="button" id="t-log" data-tab="log">Logs</button></nav>
+<div id="err" style="display:none;background:#fde2e0;color:#b3261e;padding:10px 14px;font-size:14px"></div><main>
 <div class="card" id="login" style="display:none"><h2>Password</h2>
  <input type="password" id="pw" placeholder="Upload password" autocomplete="current-password">
  <button class="btn" onclick="savePw()">Continue</button></div>
@@ -290,10 +292,21 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 let pw=localStorage.getItem('pw')||'', picked=[];
 const $=id=>document.getElementById(id);
 
-let cur='up', jobTimer=null, ACTS=null;
-function tab(t){ cur=t; ['up','ctl','log'].forEach(x=>$('t-'+x).className=x==t?'on':'');
+let curTab='up', jobTimer=null, ACTS=null;
+const HASH={up:'',ctl:'#controls',log:'#logs'};
+function oops(m){ $('err').style.display=''; $('err').textContent='Page error: '+m; }
+window.addEventListener('error', e=>oops(e.message+' (line '+e.lineno+')'));
+window.addEventListener('unhandledrejection', e=>oops(String(e.reason)));
+function showTab(t){ curTab=t; ['up','ctl','log'].forEach(x=>$('t-'+x).className=x==t?'on':'');
   $('app').style.display=t=='up'?'':'none'; $('ctl').style.display=t=='ctl'?'':'none';
-  $('logs').style.display=t=='log'?'':'none'; if(t=='ctl')loadActs(); if(t=='log')loadLog(); return false; }
+  $('logs').style.display=t=='log'?'':'none';
+  if(t=='ctl')loadActs().catch(e=>oops(e)); if(t=='log')loadLog().catch(e=>oops(e)); }
+function tabFromHash(){ return location.hash=='#controls'?'ctl':location.hash=='#logs'?'log':'up'; }
+document.querySelectorAll('nav button').forEach(b=>b.addEventListener('click',ev=>{
+  ev.preventDefault(); const t=b.dataset.tab;
+  if(history.replaceState) history.replaceState(null,'',location.pathname+location.search+HASH[t]);
+  showTab(t); }));
+window.addEventListener('hashchange',()=>showTab(tabFromHash()));
 const H=()=>({headers:{'X-Password':pw}}), Q=()=>'pw='+encodeURIComponent(pw);
 async function loadActs(){
   if(!ACTS){ const j=await (await fetch('/api/actions',H())).json(); ACTS=j;
@@ -337,7 +350,7 @@ async function loadLog(){ const n=$('logname').value||'daily.log';
   if(!ACTS) await loadActs();
   const t=await (await fetch('/api/log?name='+encodeURIComponent($('logname').value||n),H())).text();
   $('logout').textContent=t; $('logout').scrollTop=1e9; }
-function show(){ $('nav').style.display='flex';$('app').style.display='';$('login').style.display='none';load(); }
+function show(){ $('nav').style.display='flex';$('login').style.display='none';showTab(tabFromHash());load(); }
 function needPw(){ ['app','ctl','logs','nav'].forEach(x=>$(x).style.display='none'); $('login').style.display=''; }
 function savePw(){ pw=$('pw').value; localStorage.setItem('pw',pw); show(); }
 function size(b){ return b>1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(0)+' MB'; }
