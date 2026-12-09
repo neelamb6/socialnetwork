@@ -12,13 +12,22 @@ Optional:  UPLOAD_PORT=8088
 Uploads stream straight to disk as inputs/.<name>.part and get their real name only
 when complete, so half-uploaded files are never processed. Large videos (several GB) are fine.
 Downloads support resume (HTTP Range); "Download all" streams one .zip (no compression).
+
+Controls tab: run any step by hand (status, previews, cut rallies/plays, post a Reel, Story,
+carousel, Short or full video) and watch its output live. Previews show the built video/photos
+right on the page and post nothing. Jobs use the same locks as the schedule, so a button never
+runs on top of the scheduler doing the same thing. Logs tab: the last lines of every log.
 """
 import datetime as dt
 import hmac
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -69,10 +78,145 @@ def status_of(name):
         v = {}
     return " ".join(k for k in ("rallies", "plays", "youtube") if v.get(k)) or "waiting"
 
+# ---------------------------------------------------------------- controls (buttons)
+PY = sys.executable
+LOCKDIR = os.environ.get("LOCKDIR") or "/tmp"
+_P = "" if os.environ.get("LOCKDIR") else "volley_"           # host cron uses /tmp/volley_detect.lock
+
+
+def _lock(name):
+    return os.path.join(LOCKDIR, f"{_P}{name}.lock")
+
+
+def _sh(*a):
+    return [PY, os.path.join(HERE, a[0])] + list(a[1:])
+
+
+# id: (group, label, what it does, command, lock or None, posts something?)
+ACTIONS = {
+    "ig-status":        ("Check", "Instagram status", "queue, posts today, token check", _sh("ig_reels.py", "status"), None, False),
+    "yt-status":        ("Check", "YouTube status", "Shorts/videos waiting, uploads today, sign-in", _sh("yt_posts.py", "status"), None, False),
+    "day-status":       ("Check", "Game day status", "each input video: rallies / plays / YouTube done, today's Stories", _sh("daily.py", "status"), None, False),
+    "check":            ("Check", "Tools and config", "ffmpeg, cloudflared, detector, config files, folders", ["make", "-s", "-C", HERE, "check", f"OUTPUTS={OUT}", f"INPUTS={INPUTS}"], None, False),
+    "preview-reel":     ("Preview (posts nothing)", "Next Reel", "builds the next Reel + cover + caption", _sh("ig_reels.py", "preview", "1"), "ig", False),
+    "preview-story":    ("Preview (posts nothing)", "Next game-day Story", "builds the next of today's best-play Stories", _sh("daily.py", "preview-story"), "ig", False),
+    "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), "ig", False),
+    "preview-short":    ("Preview (posts nothing)", "Next YouTube Short", "builds the vertical Short", _sh("yt_posts.py", "preview-short"), "yt", False),
+    "day":              ("Process", "Run game day now", "rallies + best plays for new inputs, YouTube video, delete finished inputs", _sh("daily.py", "process"), "detect", True),
+    "detect":           ("Process", "Cut rallies only", "new videos in inputs -> rally clips in inprogress", ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh")], "detect", False),
+    "plays":            ("Process", "Cut best plays only", "smash / block / dive clips from new inputs", _sh("best_plays.py"), "detect", False),
+    "post-reel":        ("Post now", "Post a Reel", "next rally with a real play (counts toward 10/day)", _sh("ig_reels.py", "post-next"), "ig", True),
+    "post-story":       ("Post now", "Post a Story", "next of today's 3 best plays (skips the 90 min wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
+    "post-carousel":    ("Post now", "Post the carousel", "dive/smash photo post now (ignores the every-3-days rule)", _sh("ig_reels.py", "post-carousel"), "ig", True),
+    "post-short":       ("Post now", "Post a YouTube Short", "next rally as a Short (counts toward 10/day)", _sh("yt_posts.py", "post-short"), "yt", True),
+    "post-video":       ("Post now", "Upload a full video", "next full game video from inputs to YouTube", _sh("yt_posts.py", "post-video"), "yt", True),
+    "ig-resume":        ("Fix", "Resume Instagram", "clear the pause after a token / limit error", None, None, False),
+}
+LOGS = ["daily.log", "instagram.log", "youtube.log", "daily_cron.log", "ig_reels.log", "upload.log"]
+MEDIA = (".mp4", ".mov", ".jpg", ".jpeg", ".png")
+JOBS, JLOCK = {}, threading.Lock()
+
+
+def _resume():
+    w = os.path.join(OUT, ".ig_work")
+    for f in (".paused", ".backoff"):
+        p = os.path.join(w, f)
+        os.path.exists(p) and os.remove(p)
+    return "Instagram posting resumed (pause cleared).\n"
+
+
+def start_job(aid):
+    group, label, _, cmd, lock, _ = ACTIONS[aid]
+    with JLOCK:
+        for j in JOBS.values():
+            if j["action"] == aid and j["rc"] is None:
+                return j["id"]                                  # already running: show that one
+        jid = f"{time.strftime('%Y%m%d-%H%M%S')}-{aid}"
+        logdir = os.path.join(OUT, "logs", "ui")
+        os.makedirs(logdir, exist_ok=True)
+        j = {"id": jid, "action": aid, "label": label, "start": time.time(), "end": None, "rc": None,
+             "log": os.path.join(logdir, jid + ".log")}
+        JOBS[jid] = j
+        for old in sorted(JOBS)[:-30]:
+            JOBS.pop(old, None)
+    threading.Thread(target=_run, args=(j, cmd, lock), daemon=True).start()
+    return jid
+
+
+def _run(j, cmd, lock):
+    with open(j["log"], "w") as lf:
+        if cmd is None:
+            lf.write(_resume()); j["rc"], j["end"] = 0, time.time(); return
+        if lock and shutil.which("flock"):
+            os.makedirs(LOCKDIR, exist_ok=True)
+            cmd = ["flock", "-n", "-E", "75", _lock(lock)] + cmd
+        lf.write(f"$ {' '.join(cmd)}\n"); lf.flush()
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        try:
+            rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT, cwd=HERE, env=env)
+        except Exception as e:
+            lf.write(f"could not start: {e}\n"); rc = 1
+        if rc == 75:
+            lf.write("\nBusy: the schedule (or another button) is running this kind of job right now. "
+                     "Try again in a few minutes.\n")
+        j["rc"], j["end"] = rc, time.time()
+
+
+SHOW = re.compile(r"(/reel\.mp4|/cover\.jpg|/story_\d+\.mp4|_short\.mp4|play_story_preview\.mp4|"
+                  r"/_carousel/photo_\d+\.jpg|/thumb\.jpg)$")
+
+
+def job_files(j, text):
+    """What a preview/post built: the Reel + cover, Story, Short, thumbnail or carousel photos."""
+    if not j["action"].startswith(("preview", "post")) or j["rc"] != 0:
+        return []
+    found = []
+    for m in re.findall(r"(/[^\s'\"]+)", text):              # paths the command printed
+        m = m.rstrip(".,:;)")
+        if os.path.isdir(m) and m.endswith("_carousel"):
+            found += [os.path.join(m, f) for f in sorted(os.listdir(m))]
+        elif os.path.isfile(m):
+            found.append(m)
+    found = [f for f in found if SHOW.search(f)]
+    for r in () if found else (os.path.join(OUT, ".ig_work"), os.path.join(OUT, ".yt_work")):  # else: built during the run
+        for dp, _, fs in os.walk(r):
+            for f in sorted(fs):
+                fp = os.path.join(dp, f)
+                if os.path.getmtime(fp) >= j["start"] - 1:
+                    found.append(fp)
+    seen, out = set(), []
+    for f in found:
+        if f not in seen and SHOW.search(f) and os.path.isfile(f) and f.startswith(OUT):
+            seen.add(f); out.append(os.path.relpath(f, OUT))
+    return out[:30]
+
+
+def job_info(j, full=True):
+    text = ""
+    if full and os.path.exists(j["log"]):
+        with open(j["log"], errors="replace") as f:
+            text = f.read()[-20000:]
+    st = "running" if j["rc"] is None else ("done" if j["rc"] == 0 else ("busy" if j["rc"] == 75 else f"failed ({j['rc']})"))
+    d = {"id": j["id"], "action": j["action"], "label": j["label"], "status": st,
+         "started": time.strftime("%H:%M:%S", time.localtime(j["start"])),
+         "seconds": int((j["end"] or time.time()) - j["start"])}
+    if full:
+        d["output"] = text
+        d["files"] = job_files(j, text) if j["rc"] is not None else []
+    return d
+
+
+def tail(path, n=150):
+    if not os.path.exists(path):
+        return "(no log yet)"
+    with open(path, "rb") as f:
+        f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 60000))
+        return b"\n".join(f.read().splitlines()[-n:]).decode(errors="replace")
+
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Volleyball uploads</title>
+<title>Volleyball</title>
 <style>
  body{font:16px -apple-system,system-ui,sans-serif;margin:0;background:#f4f5f7;color:#1d1f23}
  header{background:#12355b;color:#fff;padding:16px 18px;font-weight:600;font-size:18px}
@@ -91,11 +235,40 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  .bar i{display:block;height:100%;width:0;background:#1f6feb}
  .ok{color:#137333}.err{color:#b3261e}
  a.dl{color:#1f6feb;font-weight:600;text-decoration:none;white-space:nowrap}
+ nav{display:flex;background:#0d2846;position:sticky;top:0;z-index:2}
+ nav a{flex:1;text-align:center;color:#b9c7da;padding:12px 0;text-decoration:none;font-weight:600}
+ nav a.on{color:#fff;box-shadow:inset 0 -3px #4c9aff}
+ .acts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+ .act{background:#e8eef7;color:#12355b;border:0;border-radius:10px;padding:12px 10px;text-align:left;font-size:15px;font-weight:600}
+ .act small{display:block;font-weight:400;color:#556;font-size:12px;margin-top:3px}
+ .act.post{background:#fff1e6;color:#8a3b00}.act.post small{color:#8a5a3a}
+ .act:disabled{opacity:.55}
+ pre{background:#0f1720;color:#d7e0ea;padding:12px;border-radius:8px;font-size:12px;white-space:pre-wrap;
+     word-break:break-word;max-height:55vh;overflow:auto;margin:8px 0 0}
+ .pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600;background:#e3e7ee}
+ .pill.running{background:#fff4ce;color:#7a5b00}.pill.done{background:#dcf5e3;color:#137333}
+ .pill.failed,.pill.busy{background:#fde2e0;color:#b3261e}
+ .media{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+ .media div{position:relative}.media img,.media video{width:100%;border-radius:8px;background:#000}
+ .media .x{position:absolute;top:4px;right:4px;background:#b3261e;color:#fff;border:0;border-radius:12px;padding:3px 8px;font-size:12px}
+ select{width:100%;padding:10px;font-size:16px;border-radius:8px;border:1px solid #ccd}
 </style></head><body>
-<header>Volleyball uploads</header><main>
+<header>Volleyball</header>
+<nav id="nav" style="display:none"><a href="#" id="t-up" class="on" onclick="tab('up')">Upload</a>
+ <a href="#" id="t-ctl" onclick="tab('ctl')">Controls</a><a href="#" id="t-log" onclick="tab('log')">Logs</a></nav><main>
 <div class="card" id="login" style="display:none"><h2>Password</h2>
  <input type="password" id="pw" placeholder="Upload password" autocomplete="current-password">
  <button class="btn" onclick="savePw()">Continue</button></div>
+<div id="ctl" style="display:none">
+ <div id="groups"></div>
+ <div class="card" id="jobcard" style="display:none"><h2 id="jobtitle">Output</h2>
+  <div><span class="pill" id="jobst"></span> <span class="meta" id="jobmeta"></span></div>
+  <pre id="jobout"></pre><div class="media" id="jobmedia"></div></div>
+ <div class="card"><h2>Recent runs</h2><div id="jobs" class="meta">None yet.</div></div>
+</div>
+<div id="logs" style="display:none"><div class="card"><h2>Logs</h2>
+ <select id="logname" onchange="loadLog()"></select>
+ <button class="btn alt" onclick="loadLog()">Refresh</button><pre id="logout">...</pre></div></div>
 <div id="app" style="display:none">
  <div class="card"><h2>Send videos to the server</h2>
   <label class="pick">Tap to choose game videos<br><span class="meta">from Photos or Files, several at once</span>
@@ -110,12 +283,60 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <script>
 let pw=localStorage.getItem('pw')||'', picked=[];
 const $=id=>document.getElementById(id);
-function show(){ if(pw){$('app').style.display='';$('login').style.display='none';load()} else $('login').style.display=''; }
+
+let cur='up', jobTimer=null, ACTS=null;
+function tab(t){ cur=t; ['up','ctl','log'].forEach(x=>$('t-'+x).className=x==t?'on':'');
+  $('app').style.display=t=='up'?'':'none'; $('ctl').style.display=t=='ctl'?'':'none';
+  $('logs').style.display=t=='log'?'':'none'; if(t=='ctl')loadActs(); if(t=='log')loadLog(); return false; }
+const H=()=>({headers:{'X-Password':pw}}), Q=()=>'pw='+encodeURIComponent(pw);
+async function loadActs(){
+  if(!ACTS){ const j=await (await fetch('/api/actions',H())).json(); ACTS=j;
+    $('logname').innerHTML=j.logs.map(n=>`<option>${n}</option>`).join('');
+    const g={}; j.actions.forEach(a=>(g[a.group]=g[a.group]||[]).push(a));
+    $('groups').innerHTML=Object.keys(g).map(k=>`<div class="card"><h2>${k}</h2><div class="acts">`+
+      g[k].map(a=>`<button class="act${a.posts?' post':''}" id="a-${a.id}" onclick="run('${a.id}',${a.posts})">${a.label}<small>${a.desc}</small></button>`).join('')+
+      `</div></div>`).join(''); }
+  loadJobs();
+}
+async function loadJobs(){
+  const j=await (await fetch('/api/jobs',H())).json();
+  $('jobs').innerHTML=j.jobs.length?j.jobs.map(x=>`<div class="row"><div><div class="name">${x.label}</div>
+    <div class="meta">${x.started} · ${x.seconds}s</div></div><span class="pill ${x.status.split(' ')[0]}">${x.status}</span>
+    <a class="dl" href="#" onclick="watch('${x.id}');return false">Open</a></div>`).join(''):'None yet.';
+}
+async function run(id,posts){
+  const a=ACTS.actions.find(x=>x.id==id);
+  if(posts && !confirm(a.label+'?\\n\\n'+a.desc+'\\n\\nThis posts for real.')) return;
+  const r=await fetch('/api/run?action='+id,{method:'POST',headers:{'X-Password':pw}});
+  if(!r.ok){alert(await r.text());return}
+  watch((await r.json()).id);
+}
+async function watch(id){
+  clearTimeout(jobTimer); $('jobcard').style.display=''; $('jobcard').scrollIntoView({behavior:'smooth'});
+  const r=await fetch('/api/job?id='+encodeURIComponent(id),H()); if(!r.ok)return;
+  const j=await r.json(), o=$('jobout'), atEnd=o.scrollTop+o.clientHeight>=o.scrollHeight-20;
+  $('jobtitle').textContent=j.label; $('jobst').textContent=j.status; $('jobst').className='pill '+j.status.split(' ')[0];
+  $('jobmeta').textContent='started '+j.started+' · '+j.seconds+'s'; o.textContent=j.output||'...';
+  if(atEnd)o.scrollTop=o.scrollHeight;
+  $('jobmedia').innerHTML=(j.files||[]).map(f=>{ const u='/out/'+f.split('/').map(encodeURIComponent).join('/')+'?'+Q();
+    const del=f.includes('_carousel/')?`<button class="x" onclick="delPhoto('${f}',this)">remove</button>`:'';
+    return /\\.(mp4|mov)$/i.test(f)?`<div><video src="${u}" controls playsinline preload="metadata"></video><div class="meta">${f.split('/').pop()}</div></div>`
+      :`<div><a href="${u}" target="_blank"><img src="${u}" loading="lazy"></a>${del}</div>`; }).join('');
+  if(j.status=='running') jobTimer=setTimeout(()=>watch(id),2000); else loadJobs();
+}
+async function delPhoto(f,b){ if(!confirm('Remove this photo from the carousel?'))return;
+  const r=await fetch('/api/delete?path='+encodeURIComponent(f),{method:'POST',headers:{'X-Password':pw}});
+  if(r.ok)b.parentNode.remove(); else alert(await r.text()); }
+async function loadLog(){ const n=$('logname').value||'daily.log';
+  if(!ACTS) await loadActs();
+  const t=await (await fetch('/api/log?name='+encodeURIComponent($('logname').value||n),H())).text();
+  $('logout').textContent=t; $('logout').scrollTop=1e9; }
+function show(){ if(pw){$('nav').style.display='flex';$('app').style.display='';$('login').style.display='none';load()} else {$('nav').style.display='none';$('login').style.display='';} }
 function savePw(){ pw=$('pw').value; localStorage.setItem('pw',pw); show(); }
 function size(b){ return b>1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(0)+' MB'; }
 async function load(){
   const r=await fetch('/api/list',{headers:{'X-Password':pw}});
-  if(r.status==401){localStorage.removeItem('pw');pw='';$('app').style.display='none';show();return}
+  if(r.status==401){localStorage.removeItem('pw');pw='';['app','ctl','logs'].forEach(x=>$(x).style.display='none');show();return}
   const j=await r.json();
   $('all').href='/download-all?pw='+encodeURIComponent(pw);
   $('list').innerHTML=j.files.length?j.files.map(f=>`<div class="row"><div><div class="name">${f.name}</div>
@@ -182,13 +403,56 @@ class H(BaseHTTPRequestHandler):
                                   "time": dt.datetime.fromtimestamp(st.st_mtime).strftime("%b %d %H:%M")})
             return self._send(200, json.dumps({"files": files}), "application/json")
         if path.startswith("/files/"):
-            return self._file(safe_name(path[7:]))
+            n = safe_name(path[7:])
+            return self._file(os.path.join(INPUTS, n), n)
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+        if path == "/api/actions":
+            return self._json({"actions": [{"id": k, "group": a[0], "label": a[1], "desc": a[2], "posts": a[5]}
+                                           for k, a in ACTIONS.items()], "logs": LOGS})
+        if path == "/api/jobs":
+            return self._json({"jobs": [job_info(j, False) for j in sorted(JOBS.values(), key=lambda j: -j["start"])]})
+        if path == "/api/job":
+            j = JOBS.get(q.get("id", ""))
+            return self._json(job_info(j)) if j else self._send(404, "no such job")
+        if path == "/api/log":
+            n = q.get("name", "")
+            if n not in LOGS:
+                return self._send(404, "unknown log")
+            return self._send(200, tail(os.path.join(OUT, "logs", n)))
+        if path.startswith("/out/"):
+            fp = self._outpath(path[5:])
+            return self._file(fp, os.path.basename(fp), inline=True) if fp else self._send(404, "not found")
         if path == "/download-all":
             return self._zip()
         self._send(404, "not found")
 
-    def _file(self, name):
-        fp = os.path.join(INPUTS, name)
+    def _json(self, d):
+        return self._send(200, json.dumps(d), "application/json")
+
+    def _outpath(self, rel):
+        fp = os.path.realpath(os.path.join(OUT, urllib.parse.unquote(rel)))
+        ok = fp.startswith(os.path.realpath(OUT) + os.sep) and os.path.isfile(fp) and fp.lower().endswith(MEDIA)
+        return fp if ok else None
+
+    def do_POST(self):
+        if not self._authed():
+            return self._send(401, "wrong password")
+        path = urllib.parse.urlparse(self.path).path
+        q = {k: v[0] for k, v in urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).items()}
+        if path == "/api/run":
+            if q.get("action") not in ACTIONS:
+                return self._send(400, "unknown action")
+            self.log_message("button: %s", q["action"])
+            return self._json({"id": start_job(q["action"])})
+        if path == "/api/delete":                      # only carousel photos you don't want posted
+            fp = self._outpath(q.get("path", ""))
+            if not fp or os.sep + "_carousel" + os.sep not in fp:
+                return self._send(400, "only carousel photos can be removed")
+            os.remove(fp)
+            return self._send(200, "removed")
+        self._send(404, "not found")
+
+    def _file(self, fp, name, inline=False):
         if not name or not os.path.isfile(fp):
             return self._send(404, "not found")
         size = os.path.getsize(fp)
@@ -201,8 +465,11 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         else:
             self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        ext = os.path.splitext(name)[1].lower()
+        ctype = {".mp4": "video/mp4", ".mov": "video/quicktime", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                 ".png": "image/png"}.get(ext, "application/octet-stream") if inline else "application/octet-stream"
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Disposition", f'{"inline" if inline else "attachment"}; filename="{name}"')
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
         self.end_headers()

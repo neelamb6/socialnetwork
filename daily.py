@@ -227,12 +227,13 @@ def find_clip(p, clip):
     return None
 
 
-def cmd_post_story(cfg):
+def cmd_post_story(cfg, preview=False, now=False):
+    """preview: build the next Story only (no posting).  now: ignore STORY_GAP_MINUTES."""
     p, s = paths(cfg), settings(cfg)
     d = ig.dirs(cfg)
-    if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
+    if not preview and not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {ig.CONFIG_FILE}")
-    if ig.is_paused(d):
+    if not preview and ig.is_paused(d):
         return
     idx = load(p)
     n = int(s["DAY_STORIES"])
@@ -246,7 +247,7 @@ def cmd_post_story(cfg):
         if not left:
             continue
         last = dinfo.get("last_story_at")
-        if last and time.time() - dt.datetime.fromisoformat(last).timestamp() < float(s["STORY_GAP_MINUTES"]) * 60:
+        if last and not (preview or now) and time.time() - dt.datetime.fromisoformat(last).timestamp() < float(s["STORY_GAP_MINUTES"]) * 60:
             log(p, f"Story: next one later (last at {last[11:16]})"); return
         r = left[0]
         clip = find_clip(p, r["clip"])
@@ -256,6 +257,11 @@ def cmd_post_story(cfg):
         os.makedirs(wd, exist_ok=True)
         meta = {"reel": os.path.join(wd, "reel.mp4")}
         play = r["play"]
+        if preview:
+            out = ig.build_rally_story(cfg, d, clip, meta, play, 0)
+            print(f"Next Story ({len(dinfo['posted']) + 1}/{len(top)} of {day}): {play['kind']} in {r['clip']} "
+                  f"at {play['t']:.1f}s\nPreview: {out}")
+            return
         log(p, f"Story {len(dinfo['posted']) + 1}/{len(top)} of {day}: {play['kind']} in {r['clip']} at {play['t']:.1f}s")
         try:
             sid, _ = ig.publish_story(cfg, ig.build_rally_story(cfg, d, clip, meta, play, 0))
@@ -269,7 +275,7 @@ def cmd_post_story(cfg):
         save(p, idx)
         log(p, f"   posted ({sid})")
         return
-    log(p, "Story: none due (no new game day, or today's best plays are all posted).")
+    (print if preview else lambda m: log(p, m))("Story: none due (no new game day, or today's best plays are all posted).")
 
 
 # ---------------------------------------------------------------- status
@@ -295,7 +301,9 @@ def main():
     if cmd == "process":
         cmd_process(cfg)
     elif cmd == "post-story":
-        cmd_post_story(cfg)
+        cmd_post_story(cfg, now="--now" in sys.argv)
+    elif cmd == "preview-story":
+        cmd_post_story(cfg, preview=True)
     elif cmd == "status":
         cmd_status(cfg)
     else:

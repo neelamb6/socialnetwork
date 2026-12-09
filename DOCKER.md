@@ -40,6 +40,27 @@ make docker-up
 The first build takes about 10 minutes and downloads around 2 GB, most of it the pose detector.
 To build a small image without play detection, set `POSE=0` in `.env`. That image has no best plays, play Stories or carousel.
 
+## Phone page: upload, controls, logs
+
+Open `http://<server-ip>:8088` on your phone and enter `UPLOAD_PASSWORD` from `ig_config.env`.
+
+| Tab | What you can do |
+|---|---|
+| Upload | Send game videos to `inputs/`, see each one's status, download one or all |
+| Controls | Run any step by hand and watch its output live |
+| Logs | The last lines of daily, Instagram, YouTube and cron logs |
+
+Controls buttons:
+
+- Check (safe): Instagram status, YouTube status, game-day status, tools and config.
+- Preview (posts nothing): next Reel with its cover, next game-day Story, the photo carousel, next YouTube Short. The built video or photos play right on the page. You can remove carousel photos you don't like before posting.
+- Process: run game day now, cut rallies only, cut best plays only.
+- Post now (asks first): a Reel, a Story (skips the 90-minute wait), the carousel (ignores the every-3-days rule), a Short, a full YouTube video.
+- Fix: resume Instagram after a pause.
+
+The buttons use the same locks as the schedule. If the scheduler is already doing that kind of job, the button shows "busy" instead of posting twice.
+Manual Reels and Shorts count toward the 10-a-day limits.
+
 ## Everyday commands (run from the repo folder)
 
 ```bash
