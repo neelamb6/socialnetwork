@@ -75,7 +75,8 @@ DEFAULTS = {
     "CAROUSEL_SIZE": "10",      # photos per carousel post (Instagram allows 2-10)
     "STORY_BEFORE_REEL": "0",   # 1 = post-next also posts the Story first (else use post-status)
     "STORY_SECONDS": "6",      # length of each highlight Story
-    "STORY_MAX": "3",          # most Stories per rally (one per strong highlight)
+    "STORY_MAX": "1",          # Stories per rally: only its best real play (0 plays = no Story)
+    "REEL_NEED_PLAY": "1",     # 1 = only post rallies with a real smash/block/dive/dig as Reels
     "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
     "PLAY_REPLAY": "1",         # best-play Stories end with a slow-motion replay
     "VIDEO_MODE": "original",
@@ -246,7 +247,8 @@ def queue(cfg, d):
         if cfg["CLIP_PATTERN"] in n or (is_reel and cfg["INCLUDE_HIGHLIGHT_REELS"] == "1"):
             files.append(os.path.join(d["inprogress"], n))
     files.sort(key=lambda p: (os.path.getmtime(p), p))
-    return files
+    sk = skipped(d) if cfg.get("REEL_NEED_PLAY", "1") == "1" else {}
+    return [f for f in files if os.path.basename(f) not in sk]
 
 
 def posted_today(d):
@@ -568,8 +570,12 @@ def build(cfg, d, clip, force=False):
     name = os.path.splitext(os.path.basename(clip))[0]
     wd = os.path.join(d["work"], name)
     meta_path = os.path.join(wd, "meta.json")
+    keep = {}
     if os.path.exists(meta_path) and not force:
-        return json.load(open(meta_path))
+        old = json.load(open(meta_path))
+        if old.get("cover_v") == COVER_V or old.get("mode") != "original":
+            return old
+        keep = {k: old[k] for k in ("story_ids", "story_id") if old.get(k)}   # Stories already up
     os.makedirs(wd, exist_ok=True)
 
     dur, w, h = probe(cfg, clip)
@@ -607,7 +613,10 @@ def build(cfg, d, clip, force=False):
     caption = f"{caption_line}\n\n{cfg['HASHTAGS']}"
 
     if cfg["VIDEO_MODE"] == "original":
-        return build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok, caption, dur, w, h)
+        meta = build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok, caption, dur, w, h)
+        if keep:
+            meta.update(keep); json.dump(meta, open(meta_path, "w"), indent=2)
+        return meta
 
     # ---- animated intro: slow zoom on artwork + title/subtitle fade-in
     T = float(cfg["INTRO_SECONDS"]); fps = 30; frames_n = int(T * fps)
@@ -747,6 +756,68 @@ def best_action_frame(cfg, clip, dur, fps=10, W=320, H=180, all_peaks=False):
     return best / fps, cx, cy, True
 
 
+COVER_V = 2          # cover built from a confirmed play (bump to rebuild old covers)
+
+
+def clip_plays(cfg, d, clip):
+    """Real plays in this rally (smash/block with ball contact, saved dive/dig), best first.
+    [] = none, None = pose detector not installed. Cached per clip."""
+    cp = os.path.join(d["work"], "clip_plays.json")
+    try:
+        cache = json.load(open(cp))
+    except Exception:
+        cache = {}
+    key = f"{os.path.basename(clip)}:{os.path.getsize(clip)}"
+    if key in cache:
+        return cache[key]
+    import best_plays
+    log(d, f"   looking for real plays in {os.path.basename(clip)} ...")
+    plays = best_plays.clip_plays(cfg, clip)
+    if plays is None:
+        log(d, "   pose detector missing (python3 -m pip install --user ultralytics): no play check")
+        return None
+    plays = [{k: p[k] for k in ("t", "kind", "score", "box")} for p in plays]
+    try:
+        cache = json.load(open(cp))
+    except Exception:
+        cache = {}
+    cache[key] = plays
+    json.dump(cache, open(cp, "w"), indent=1)
+    return plays
+
+
+def skipped(d):
+    try:
+        return json.load(open(os.path.join(d["work"], "skipped.json")))
+    except Exception:
+        return {}
+
+
+def mark_skipped(d, clip, why):
+    sk = skipped(d)
+    sk[os.path.basename(clip)] = {"why": why, "at": dt.datetime.now().isoformat(timespec="seconds")}
+    json.dump(sk, open(os.path.join(d["work"], "skipped.json"), "w"), indent=1)
+
+
+def play_frame(cfg, clip, play, w, h, out, aspect=(3, 4), size=(1080, 1440)):
+    """Sharp full-resolution photo of the player making the play: whole body plus room
+    for the ball, at most ~1.35x zoom so it never looks soft. Colours as recorded."""
+    box = play["box"]
+    t = _sharpest_time(cfg, clip, play["t"], box, w, h)
+    ph = (box[3] - box[1]) * h
+    ch = min(h, max(3.0 * ph, size[1] / 1.35, 0.5 * h))
+    cw = ch * aspect[0] / aspect[1]
+    if cw > w:
+        cw = w; ch = cw * aspect[1] / aspect[0]
+    cw, ch = int(cw) // 2 * 2, int(ch) // 2 * 2
+    pcx, pcy = (box[0] + box[2]) / 2 * w, (box[1] + box[3]) / 2 * h
+    x = int(min(max(pcx - cw / 2, 0), w - cw))
+    y = int(min(max(pcy - ch * 0.55, 0), h - ch))       # player a bit below centre: ball above
+    ff(cfg, "-ss", f"{t:.3f}", "-i", clip, "-frames:v", "1",
+       "-vf", f"crop={cw}:{ch}:{x}:{y},scale={size[0]}:{size[1]}:flags=lanczos", "-q:v", "1", out)
+    return t, (pcy - y) / ch
+
+
 def _png_h(path):
     with open(path, "rb") as f:
         head = f.read(24)
@@ -778,23 +849,27 @@ def build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok,
     # ---- vertical 9:16 cover (1080x1920) built around the best action moment.
     # Instagram's profile grid shows only the centre 3:4 part (1080x1440), so the
     # action shot AND the title are kept inside that safe box.
-    t_best, cx, cy, found = best_action_frame(cfg, clip, dur)
     shot = os.path.join(wd, "action.jpg")
-    zoom = float(cfg.get("COVER_ZOOM", "1.35")) if found else 1.0
-    ch = int(h / zoom) // 2 * 2                  # crop a 3:4 portrait around the action
-    cw = int(ch * 3 / 4) // 2 * 2
-    if cw > w:
-        cw = w // 2 * 2; ch = int(cw * 4 / 3) // 2 * 2
-    x = int(min(max(cx * w - cw / 2, 0), w - cw))
-    y = int(min(max(cy * h - ch * 0.55, 0), h - ch))
-    ff(cfg, "-ss", f"{t_best:.2f}", "-i", clip, "-frames:v", "1",
-       "-vf", f"crop={cw}:{ch}:{x}:{y},scale=1080:1440:flags=lanczos", "-q:v", "2", shot)
+    found = clip_plays(cfg, d, clip)             # None = detector missing (no quality gate then)
+    plays = found or []
+    if plays:
+        best = plays[0]
+        t_best, act_y = play_frame(cfg, clip, best, w, h, shot)
+        style = f"play:{best['kind']} @ {t_best:.1f}s"
+    else:
+        # no confirmed play: full-height frame of the busiest sharp moment, no zoom
+        t_best, cx, cy, _ = best_action_frame(cfg, clip, dur)
+        ch = h // 2 * 2; cw = int(ch * 3 / 4) // 2 * 2
+        x = int(min(max(cx * w - cw / 2, 0), w - cw))
+        ff(cfg, "-ss", f"{t_best:.2f}", "-i", clip, "-frames:v", "1",
+           "-vf", f"crop={cw}:{ch}:{x}:0,scale=1080:1440:flags=lanczos", "-q:v", "1", shot)
+        act_y, style = cy, f"frame @ {t_best:.1f}s"
+    shutil.copy(shot, art)                       # plain photo, original colours (no style filter)
     full = os.path.join(wd, "full.jpg")
     ff(cfg, "-ss", f"{t_best:.2f}", "-i", clip, "-frames:v", "1", "-vf", "scale=1080:-2", "-q:v", "3", full)
-    style = "local:" + local_artwork(cfg, d, shot, art) + f" @ {t_best:.1f}s"
     # title goes at the top or bottom of the safe box, away from the action
-    act_y = (cy * h - y) / ch                    # 0 = top of crop, 1 = bottom
-    top = act_y > 0.45
+    # smash/block: the ball is up high, so the title goes low (on the sand)
+    top = act_y > 0.45 and not (plays and plays[0]["kind"] in ("smash", "block"))
     # inside the grid crop, clear of the Reel icon in the top-right corner
     t1, t2 = title_pngs(wd, title, sub)
     bg = ("[1:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
@@ -819,17 +894,17 @@ def build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok,
     meta = {"clip": os.path.basename(clip), "title": title, "style": style, "ai_art": ai_ok,
             "caption": caption, "cover_ms": 0, "reel": reel, "cover": cover,
             "duration": round(dur, 1), "size_mb": round(size_mb, 1), "mode": "original",
-            "best_t": round(t_best, 2)}
+            "best_t": round(t_best, 2), "plays": found, "cover_v": COVER_V}
     json.dump(meta, open(meta_path, "w"), indent=2)
     return meta
 
 
-def story_moments(cfg, clip, meta):
-    """Times of each separate highlight in the clip (1..STORY_MAX)."""
-    if not meta.get("story_peaks"):
-        dur = probe(cfg, clip)[0]
-        meta["story_peaks"] = [round(t, 2) for t in best_action_frame(cfg, clip, dur, all_peaks=True)]
-    return meta["story_peaks"]
+def story_moments(cfg, d, clip, meta):
+    """The rally's best real plays for Stories (STORY_MAX, default 1). [] = no Story."""
+    plays = meta.get("plays")
+    if plays is None:
+        plays = clip_plays(cfg, d, clip) or []
+    return plays[:max(0, int(cfg.get("STORY_MAX", "1")))]
 
 
 def build_story(cfg, d, clip, meta, t_best=None, idx=0):
@@ -1183,9 +1258,21 @@ def cmd_post_next(cfg, d):
         q = queue(cfg, d)
         if not q:
             log(d, "Queue empty: no rally clips in inprogress."); return
-        clip = q[0]
-        log(d, f"Posting {os.path.basename(clip)}")
-        meta = build(cfg, d, clip)
+        meta = None
+        for clip in q[:6]:
+            meta = build(cfg, d, clip)
+            if cfg.get("REEL_NEED_PLAY", "1") == "1" and meta.get("mode") == "original" and not meta.get("plays") \
+                    and meta.get("plays") is not None:
+                mark_skipped(d, clip, "no real play")
+                log(d, f"Skipped {os.path.basename(clip)}: no smash, block, dive or saved dig "
+                       "(stays in inprogress for YouTube)")
+                meta = None
+                continue
+            break
+        if meta is None:
+            log(d, "No rally with a real play this time; nothing posted."); return
+        log(d, f"Posting {os.path.basename(clip)}"
+               + (f"  ({meta['plays'][0]['kind']} cover)" if meta.get("plays") else ""))
         if cfg["STORY_BEFORE_REEL"] == "1" and not meta.get("story_ids"):
             try:
                 post_stories(cfg, d, clip, meta)            # remembered: no double Stories on retry
@@ -1237,6 +1324,9 @@ def cmd_status(cfg, d):
     for p in q[:10]:
         print("   ", os.path.basename(p))
     print(f"Posted today: {posted_today(d)} / {cfg['POSTS_PER_DAY']}")
+    sk = skipped(d)
+    if sk:
+        print(f"Skipped (no real play): {len(sk)}  - list in {os.path.join(d['work'], 'skipped.json')}")
     print(f"Post times: {cfg['POST_TIMES']}")
     print(f"Cover art: {'Gemini AI' if cfg['GEMINI_API_KEY'] else 'local styles (no AI service)'};  "
           f"Instagram: {'set' if cfg['IG_ACCESS_TOKEN'] and cfg['IG_USER_ID'] else 'MISSING'}")
@@ -1303,21 +1393,37 @@ def cmd_remove():
     print("Schedule removed.")
 
 
+def build_rally_story(cfg, d, clip, meta, play, idx):
+    """Same look as the best-play Stories: the play cut from the rally, framed on the
+    player, a label like SMASH! on top, then a slow-motion replay."""
+    import best_plays
+    wd = os.path.dirname(meta["reel"])
+    seg = os.path.join(wd, f"play_{idx}.mp4")
+    out = os.path.join(wd, f"story_{idx}.mp4")
+    if not os.path.exists(out):
+        best_plays.cut(cfg, best_plays.settings(cfg), clip, dict(play), seg)
+        build_play_story(cfg, d, seg, out)
+    return out
+
+
 def post_stories(cfg, d, clip, meta, again=False):
-    """Post one Story per highlight; remembers which ones are already up."""
+    """One Story of the rally's best real play; none when the rally has no such play."""
     meta_path = os.path.join(os.path.dirname(meta["reel"]), "meta.json")
-    peaks = story_moments(cfg, clip, meta)
+    plays = story_moments(cfg, d, clip, meta)
     done = {} if again else dict(meta.get("story_ids") or {})
-    log(d, f"   {len(peaks)} highlight(s) at " + ", ".join(f"{t:.1f}s" for t in peaks))
-    for i, t in enumerate(peaks):
+    if not plays:
+        log(d, "   no smash, block, dive or saved dig in this rally: no Story")
+        return done
+    for i, p in enumerate(plays):
         if str(i) in done:
             continue
-        sid, _ = publish_story(cfg, build_story(cfg, d, clip, meta, t, i))
+        log(d, f"   Story: {p['kind']} at {p['t']:.1f}s (score {p['score']:.2f})")
+        sid, _ = publish_story(cfg, build_rally_story(cfg, d, clip, meta, p, i))
         done[str(i)] = sid
         meta["story_ids"] = done; meta["story_id"] = sid
         json.dump(meta, open(meta_path, "w"), indent=2)
-        log(d, f"   Story {i + 1}/{len(peaks)} posted ({sid})")
-        if i < len(peaks) - 1:
+        log(d, f"   Story {i + 1}/{len(plays)} posted ({sid})")
+        if i < len(plays) - 1:
             time.sleep(30)
     return done
 
@@ -1538,7 +1644,7 @@ def carousel_photo(cfg, clip, out, moment, num=None, cover=False):
     img = still_frame(cfg, clip, t)
     pcx, pcy = (box[0] + box[2]) / 2 * w, (box[1] + box[3]) / 2 * h
     ph = (box[3] - box[1]) * h
-    ch = int(min(h, max(0.62 * h, 3.0 * ph)))          # never zoom more than ~1.6x (stays sharp)
+    ch = int(min(h, max(1350 / 1.3, 0.62 * h, 3.0 * ph)))   # whole player, max ~1.3x zoom (stays sharp)
     cw = int(ch * 4 / 5)
     x = int(min(max(pcx - cw / 2, 0), w - cw)); y = int(min(max(pcy - ch * 0.5, 0), h - ch))
     img = img.crop((x, y, x + cw, y + ch)).resize((1080, 1350), Image.LANCZOS)
@@ -1581,7 +1687,8 @@ def build_carousel(cfg, d):
     ranked = []
     for c in clips:
         print(f"   checking {os.path.basename(c)} ...", flush=True)
-        ms = pose_moments(cfg, d, c) or []
+        ms = [dict(p, kind={"smash": "hit"}.get(p["kind"], p["kind"]))
+              for p in (clip_plays(cfg, d, c) or []) if p["kind"] in ("smash", "block", "dive")]
         if ms and ms[0]["score"] >= min_score:
             ranked.append((ms[0]["score"], c, ms[0]))
             print(f"      {ms[0]['kind']} at {ms[0]['t']:.1f}s  (score {ms[0]['score']:.2f})")
@@ -1745,7 +1852,9 @@ def cmd_post_status(cfg, d):
     clip = q[0]
     meta = build(cfg, d, clip)
     again = "--again" in sys.argv
-    peaks = story_moments(cfg, clip, meta)
+    peaks = story_moments(cfg, d, clip, meta)
+    if not peaks:
+        log(d, f"{os.path.basename(clip)}: no smash, block, dive or saved dig; no Story posted."); return
     if not again and len(meta.get("story_ids") or {}) >= len(peaks):
         log(d, f"Stories for {os.path.basename(clip)} already posted. "
                "Run post-next for the Reel, or add --again to post them again."); return
@@ -1762,6 +1871,7 @@ def cmd_post_status(cfg, d):
 PLAY_LABELS = {
     "smash": ["SMASH!", "BOOM!", "HIGH FLYER", "UP AT THE NET", "SENT IT", "SKY BALL"],
     "dive": ["WHAT A DIVE", "FULL LAYOUT", "SAND? WHAT SAND?", "NOT TOUCHING THE GROUND TODAY"],
+    "block": ["ROOF!", "THE WALL", "NOT IN MY HOUSE", "STUFFED", "DENIED AT THE NET"],
     "dig": ["BIG DIG", "GREAT RECEIVE", "HOW DID THAT COME BACK?", "DIG OF THE NIGHT"],
     "hit": ["NICE HIT", "TOP PLAY"],
 }

@@ -497,6 +497,79 @@ def pose_plays(cfg, video, cands, w, h):
     return plays
 
 
+def confirm_plays(cfg, s, v, key, windows, base, limit, gap=None):
+    """Score the pose windows and keep only real plays: saved dives/digs, smashes and
+    blocks with the ball checked. Best first."""
+    gap = float(s["PLAY_GAP"]) if gap is None else gap
+    plays = [b for f in windows for b in score_window(f, 1280, 720)]
+    plays.sort(key=lambda p: -p["score"])
+    save_p = os.path.join(base, ".save_cache.json")
+    saves = jload(save_p)
+    con_p = os.path.join(base, ".contact_cache.json")
+    contacts = jload(con_p)
+    keep, checked = [], 0
+    for p in plays:
+        if p["score"] < float(s["PLAY_MIN_SCORE"]):
+            continue
+        if not all(abs(p["t"] - q["t"]) >= gap for q in keep):
+            continue
+        if p["kind"] in ("dig", "dive") and s["PLAY_NEED_SAVE"] != "0":
+            ck = f"{key}@{p['t']}"
+            if ck not in saves:
+                saves[ck] = team_touch_after(cfg, v, p)
+                jset(save_p, {ck: saves[ck]})
+            if not saves[ck]:
+                say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
+                continue
+        if p.get("need_ball") and (s["PLAY_NEED_CONTACT"] == "0" or checked >= 40):
+            continue
+        if p["kind"] in ("smash", "block") and s["PLAY_NEED_CONTACT"] != "0":
+            ck = f"{key}@{p['t']}"
+            checked += p.get("need_ball", False) and ck not in contacts
+            if ck not in contacts:
+                try:
+                    contacts[ck] = list(ball_contact(cfg, v, p))
+                except Exception as e:                 # no ball model etc: keep the pose decision
+                    say(f"   ball check failed ({e}); keeping pose result")
+                    contacts[ck] = ["?", {}]
+                jset(con_p, {ck: contacts[ck]})
+            kind, info = contacts[ck]
+            kind = "?" if kind == "?" else contact_kind(info)
+            if kind in ("smash", "block"):
+                p["kind"] = kind
+            elif p.get("need_ball"):
+                continue                               # standing hit without a hard ball: not a highlight
+            elif kind == "?" or (p["kind"] == "smash" and kind != "set"):
+                pass                                   # ball not visible: trust the body pose (smash only)
+            else:
+                why = "ball only set, not hit" if kind == "set" else "no ball contact on the block"
+                say(f"   skip {p['kind']} at {p['t']:.1f}s: {why}")
+                continue
+        keep.append(p)
+        if len(keep) >= limit:
+            break
+    return keep
+
+
+def clip_plays(cfg, clip, limit=3):
+    """Real plays inside one rally clip (for its Story and Reel cover). Best first.
+    Returns None when the pose detector isn't installed."""
+    if ig.pose_model() is None:
+        return None
+    s = settings(cfg)
+    base = os.path.join(cfg["OUTPUTS_DIR"], "plays")
+    os.makedirs(base, exist_ok=True)
+    key = f"{os.path.basename(clip)}:{os.path.getsize(clip)}"
+    dur, w, h = ig.probe(cfg, clip)
+    cache_p = os.path.join(base, ".pose_cache.json")
+    cache = jload(cache_p)
+    if key not in cache:
+        cands = motion_candidates(cfg, clip, dur, max(6, int(dur / 3)), 4.0)
+        jset(cache_p, {key: pose_plays(cfg, clip, cands, w, h), key + "#n": len(cands)})
+        cache = jload(cache_p)
+    return confirm_plays(cfg, s, clip, key, cache[key], base, limit, gap=3.0)
+
+
 # ------------------------------------------------------------ cutting
 def color_tags(cfg, path):
     import re
@@ -542,53 +615,7 @@ def scan_video(cfg, s, v, only_list=False, force=False):
         windows += pose_plays(cfg, v, new, w, h)
         jset(cache_p, {key: windows, key + "#n": want})
     del cache
-    plays = [b for f in windows for b in score_window(f, 1280, 720)]
-    plays.sort(key=lambda p: -p["score"])
-    save_p = os.path.join(base, ".save_cache.json")
-    saves = jload(save_p)
-    con_p = os.path.join(base, ".contact_cache.json")
-    contacts = jload(con_p)
-    keep, checked = [], 0
-    for p in plays:
-        if p["score"] < float(s["PLAY_MIN_SCORE"]):
-            continue
-        if not all(abs(p["t"] - q["t"]) >= float(s["PLAY_GAP"]) for q in keep):
-            continue
-        if p["kind"] in ("dig", "dive") and s["PLAY_NEED_SAVE"] != "0":
-            ck = f"{key}@{p['t']}"
-            if ck not in saves:
-                saves[ck] = team_touch_after(cfg, v, p)
-                jset(save_p, {ck: saves[ck]})
-            if not saves[ck]:
-                say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
-                continue
-        if p.get("need_ball") and (s["PLAY_NEED_CONTACT"] == "0" or checked >= 40):
-            continue
-        if p["kind"] in ("smash", "block") and s["PLAY_NEED_CONTACT"] != "0":
-            ck = f"{key}@{p['t']}"
-            checked += p.get("need_ball", False) and ck not in contacts
-            if ck not in contacts:
-                try:
-                    contacts[ck] = list(ball_contact(cfg, v, p))
-                except Exception as e:                 # no ball model etc: keep the pose decision
-                    say(f"   ball check failed ({e}); keeping pose result")
-                    contacts[ck] = ["?", {}]
-                jset(con_p, {ck: contacts[ck]})
-            kind, info = contacts[ck]
-            kind = "?" if kind == "?" else contact_kind(info)
-            if kind in ("smash", "block"):
-                p["kind"] = kind
-            elif p.get("need_ball"):
-                continue                               # standing hit without a hard ball: not a highlight
-            elif kind == "?" or (p["kind"] == "smash" and kind != "set"):
-                pass                                   # ball not visible: trust the body pose (smash only)
-            else:
-                why = "ball only set, not hit" if kind == "set" else "no ball contact on the block"
-                say(f"   skip {p['kind']} at {p['t']:.1f}s: {why}")
-                continue
-        keep.append(p)
-        if len(keep) >= int(s["PLAYS_PER_VIDEO"]):
-            break
+    keep = confirm_plays(cfg, s, v, key, windows, base, int(s["PLAYS_PER_VIDEO"]))
     keep.sort(key=lambda p: p["t"])
     if not keep:
         say("   no strong plays found")

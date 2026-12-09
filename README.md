@@ -53,7 +53,7 @@ cp ig_config.example.env ig_config.env   # fill IG_USER_ID and IG_ACCESS_TOKEN
 python3 ig_reels.py status
 python3 ig_reels.py preview 2            # build covers/captions without posting
 python3 ig_reels.py post-next            # post next rally as a Reel, then move it to posted/
-python3 ig_reels.py post-status          # highlight Stories for the next rally
+python3 ig_reels.py post-status          # Story of the next rally's best real play (none = no Story)
 python3 ig_reels.py preview-carousel     # best dive/smash photos from the next clips
 python3 ig_reels.py post-carousel
 python3 ig_reels.py post-animated        # next video in outputs/animated/inprogress
