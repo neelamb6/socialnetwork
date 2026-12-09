@@ -279,8 +279,10 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  <button class="btn alt" onclick="loadLog()">Refresh</button><pre id="logout">...</pre></div></div>
 <div id="app" style="display:none">
  <div class="card"><h2>Send videos to the server</h2>
-  <label class="pick">Tap to choose game videos<br><span class="meta">from Photos or Files, several at once</span>
-   <input type="file" id="files" accept="video/*" multiple style="display:none" onchange="queueFiles()"></label>
+  <label class="pick" id="pick">Tap to choose game videos<br><span class="meta">pick several at once, tap again to add more
+   (or drag files here)</span>
+   <input type="file" id="files" accept="video/*" multiple style="display:none" onchange="queueFiles(this.files)"></label>
+  <div class="meta" id="upsum" style="margin-top:8px"></div>
   <div id="up"></div>
   <button class="btn" id="go" onclick="startUpload()" style="display:none">Upload</button></div>
  <div class="card"><h2>In inputs on the server</h2><div id="list" class="meta">Loading...</div>
@@ -289,7 +291,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
   <a href="#" onclick="localStorage.removeItem('pw');location.reload()">Sign out</a></p>
 </div></main>
 <script>
-let pw=localStorage.getItem('pw')||'', picked=[];
+let pw=localStorage.getItem('pw')||'';
 const $=id=>document.getElementById(id);
 
 let curTab='up', jobTimer=null, ACTS=null;
@@ -364,25 +366,48 @@ async function load(){
    <a class="dl" href="/files/${encodeURIComponent(f.name)}?pw=${encodeURIComponent(pw)}" download>Download</a></div>`).join('')
    :'No videos in inputs right now.';
 }
-function queueFiles(){
-  picked=[...$('files').files];
-  $('up').innerHTML=picked.map((f,i)=>`<div class="row"><div style="flex:1"><div class="name">${f.name}</div>
-   <div class="meta" id="m${i}">${size(f.size)} · ready</div><div class="bar"><i id="b${i}"></i></div></div></div>`).join('');
-  $('go').style.display=picked.length?'':'none';
+const PAR=3;                       // files uploading at the same time
+let items=[], busy=0, running=false;
+function queueFiles(list){
+  for(const f of list){
+    if(items.some(it=>it.f.name==f.name && it.f.size==f.size && it.st!='err')) continue;   // same file twice
+    const i=items.length; items.push({f,i,st:'ready'});
+    $('up').insertAdjacentHTML('beforeend',`<div class="row" id="r${i}"><div style="flex:1"><div class="name">${f.name}</div>
+     <div class="meta" id="m${i}">${size(f.size)} · ready</div><div class="bar"><i id="b${i}"></i></div></div></div>`);
+  }
+  $('files').value='';                                     // so the same picker can add more
+  sum(); if(running) pump();
 }
-function sendOne(f,i){ return new Promise(res=>{
-  const x=new XMLHttpRequest(); x.open('PUT','/upload?name='+encodeURIComponent(f.name));
-  x.setRequestHeader('X-Password',pw);
+function sum(){
+  const c=k=>items.filter(x=>x.st==k).length, ready=c('ready'), err=c('err');
+  $('go').style.display=(ready||err)&&!running?'':'none';
+  $('go').textContent=err&&!ready?`Retry ${err} failed`:`Upload ${ready+err} video${ready+err==1?'':'s'}`;
+  $('upsum').textContent=items.length?`${c('ok')} of ${items.length} uploaded`+(c('up')?` · ${c('up')} uploading now`:'')+(err?` · ${err} failed`:''):'';
+}
+function sendOne(it){ return new Promise(res=>{
+  const {f,i}=it, x=new XMLHttpRequest(); it.st='up'; sum();
+  x.open('PUT','/upload?name='+encodeURIComponent(f.name)); x.setRequestHeader('X-Password',pw);
   x.upload.onprogress=e=>{ if(e.lengthComputable){ const p=e.loaded/e.total*100; $('b'+i).style.width=p+'%';
      $('m'+i).textContent=size(f.size)+' · '+p.toFixed(0)+'%'; } };
-  x.onload=()=>{ const ok=x.status==200; $('m'+i).innerHTML=size(f.size)+' · '+(ok?'<span class=ok>uploaded</span>':'<span class=err>failed: '+x.responseText+'</span>'); res(ok); };
-  x.onerror=()=>{ $('m'+i).innerHTML='<span class=err>connection lost, try again</span>'; res(false); };
+  x.onload=()=>{ const ok=x.status==200; it.st=ok?'ok':'err';
+    $('m'+i).innerHTML=size(f.size)+' · '+(ok?'<span class=ok>'+(x.responseText=='ok'?'uploaded':x.responseText)+'</span>':'<span class=err>failed: '+x.responseText+'</span>'); res(ok); };
+  x.onerror=()=>{ it.st='err'; $('m'+i).innerHTML='<span class=err>connection lost, will retry if you tap Retry</span>'; res(false); };
   x.send(f); }); }
-async function startUpload(){
-  $('go').disabled=true; $('go').textContent='Uploading...';
-  for(let i=0;i<picked.length;i++) await sendOne(picked[i],i);
-  $('go').disabled=false; $('go').textContent='Upload'; load();
+function pump(){
+  while(busy<PAR){
+    const it=items.find(x=>x.st=='ready'); if(!it) break;
+    busy++; sendOne(it).then(()=>{ busy--; sum(); load(); pump(); });
+  }
+  if(!busy){ running=false; sum(); }
 }
+function startUpload(){ items.forEach(x=>{ if(x.st=='err'){ x.st='ready'; $('b'+x.i).style.width='0'; } });
+  running=true; sum(); pump(); }
+window.addEventListener('beforeunload',e=>{ if(busy){ e.preventDefault(); e.returnValue=''; } });
+(()=>{ const z=$('pick');                                   // drag and drop (computer)
+  ['dragenter','dragover'].forEach(t=>z.addEventListener(t,e=>{e.preventDefault(); z.style.background='#eef4ff';}));
+  ['dragleave','drop'].forEach(t=>z.addEventListener(t,e=>{e.preventDefault(); z.style.background='';}));
+  z.addEventListener('drop',e=>queueFiles([...e.dataTransfer.files].filter(f=>/\\.(mov|mp4|m4v|avi|mkv)$/i.test(f.name))));
+})();
 show();
 </script></body></html>"""
 
