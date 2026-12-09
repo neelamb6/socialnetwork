@@ -23,7 +23,7 @@ The image holds only the code and tools. Your videos and your secrets stay on th
 
 ```bash
 # 1. Install Docker (Ubuntu)
-sudo apt install -y docker.io docker-compose-v2
+sudo apt install -y docker.io docker-compose-v2 docker-buildx
 sudo usermod -aG docker $USER      # then log out and back in
 
 # 2. Get the code (your secrets stay in this folder, git ignores them)
