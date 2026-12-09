@@ -874,6 +874,47 @@ def graph(cfg, method, path, params=None):
         raise RuntimeError(f"Instagram API error {e.code}: {e.read().decode(errors='ignore')[:500]}")
 
 
+RATE_CODES = {4, 17, 32, 613}                     # Meta "too many calls" errors: wait, don't pause
+
+
+def _rate_limited(err):
+    t = str(err)
+    m = re.search(r'"code":\s*(\d+)', t)
+    return (m and int(m.group(1)) in RATE_CODES) or "request limit" in t.lower() or "rate limit" in t.lower()
+
+
+def on_fail(d, err):
+    """after a failed post: rate limit -> wait ~1 h and retry by itself; access denied -> pause."""
+    if _rate_limited(err):
+        until = time.time() + 3600
+        open(os.path.join(d["work"], ".backoff"), "w").write(str(int(until)))
+        log(d, f"   Instagram rate limit: nothing lost, will try again after "
+               f"{time.strftime('%H:%M', time.localtime(until))}.")
+    elif "OAuthException" in str(err) or "blocked" in str(err).lower():
+        open(os.path.join(d["work"], ".paused"), "w").write(str(err))
+        log(d, "   Posting PAUSED (Meta blocked/denied access). Fix it, then run: make ig-resume")
+
+
+def is_paused(d):
+    """True (and logs why) while posting is paused or waiting out a rate limit."""
+    pp, bp = os.path.join(d["work"], ".paused"), os.path.join(d["work"], ".backoff")
+    if os.path.exists(pp) and _rate_limited(open(pp).read()):
+        os.remove(pp)                             # old versions paused on rate limits: undo that
+    if os.path.exists(pp):
+        log(d, "Posting is paused after a Meta access error; see logs/instagram.log. Resume: make ig-resume")
+        return True
+    if os.path.exists(bp):
+        try:
+            until = float(open(bp).read().strip())
+        except ValueError:
+            until = 0
+        if time.time() < until:
+            log(d, f"Waiting out Instagram's rate limit until {time.strftime('%H:%M', time.localtime(until))}.")
+            return True
+        os.remove(bp)
+    return False
+
+
 def publish(cfg, meta):
     if "graph.instagram.com" in cfg["GRAPH_HOST"]:
         return publish_via_tunnel(cfg, meta)   # Instagram Login: URL upload only
@@ -881,13 +922,14 @@ def publish(cfg, meta):
 
 
 def wait_and_publish(cfg, cid, on_finished=None):
-    for _ in range(90):  # up to ~15 min
+    time.sleep(20)
+    for i in range(40):  # up to ~18 min; few calls so the hourly API limit isn't used up
         s = graph(cfg, "GET", cid, {"fields": "status_code,status"})
         if s.get("status_code") == "FINISHED":
             break
         if s.get("status_code") in ("ERROR", "EXPIRED"):
             raise RuntimeError(f"Instagram processing failed: {s}")
-        time.sleep(10)
+        time.sleep(min(45, 15 + 5 * i))
     else:
         raise RuntimeError("Instagram processing timed out")
     if on_finished:
@@ -1055,8 +1097,8 @@ def cmd_post_next(cfg, d):
     try:
         if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
             sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
-        if os.path.exists(os.path.join(d["work"], ".paused")):
-            log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+        if is_paused(d):
+            return
         limit = int(cfg["POSTS_PER_DAY"])
         if posted_today(d) >= limit:
             log(d, f"Daily limit of {limit} reached; nothing posted."); return
@@ -1090,10 +1132,7 @@ def cmd_post_next(cfg, d):
         raise
     except Exception as e:
         log(d, f"   FAILED: {e}")
-        if "OAuthException" in str(e) or "blocked" in str(e).lower():
-            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
-            log(d, "   Posting PAUSED (Meta blocked/denied access). Fix it, then delete "
-                   f"{os.path.join(d['work'], '.paused')} to resume.")
+        on_fail(d, e)
         sys.exit(1)
     finally:
         os.path.exists(lock) and os.remove(lock)
@@ -1471,13 +1510,13 @@ def build_carousel(cfg, d):
 
 
 def _wait_ready(cfg, cid):
-    for _ in range(60):
+    for i in range(40):
         s = graph(cfg, "GET", cid, {"fields": "status_code"})
         if s.get("status_code") == "FINISHED":
             return
         if s.get("status_code") in ("ERROR", "EXPIRED"):
             raise RuntimeError(f"Instagram processing failed: {s}")
-        time.sleep(5)
+        time.sleep(min(20, 3 + 3 * i))
     raise RuntimeError("Instagram processing timed out")
 
 
@@ -1493,8 +1532,8 @@ def cmd_preview_carousel(cfg, d):
 def cmd_post_carousel(cfg, d):
     if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
-    if os.path.exists(os.path.join(d["work"], ".paused")):
-        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    if is_paused(d):
+        return
     wd = os.path.join(d["work"], "_carousel")
     mp = os.path.join(wd, "meta.json")
     meta = json.load(open(mp)) if os.path.exists(mp) else build_carousel(cfg, d)
@@ -1521,8 +1560,7 @@ def cmd_post_carousel(cfg, d):
             tun.close()
     except Exception as e:
         log(d, f"   FAILED: {e}")
-        if "OAuthException" in str(e) or "blocked" in str(e).lower():
-            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+        on_fail(d, e)
         sys.exit(1)
     hist_path = os.path.join(d["work"], "history.json")
     try:
@@ -1555,8 +1593,8 @@ def cmd_post_animated(cfg, d):
     os.makedirs(inp, exist_ok=True); os.makedirs(done, exist_ok=True)
     if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
-    if os.path.exists(os.path.join(d["work"], ".paused")):
-        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    if is_paused(d):
+        return
     vids = sorted((os.path.join(inp, n) for n in os.listdir(inp)
                    if n.lower().endswith((".mp4", ".mov")) and not n.startswith(".")), key=os.path.getmtime)
     if not vids:
@@ -1584,8 +1622,7 @@ def cmd_post_animated(cfg, d):
         mid, link = publish(cfg, meta)
     except Exception as e:
         log(d, f"   FAILED: {e}")
-        if "OAuthException" in str(e) or "blocked" in str(e).lower():
-            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+        on_fail(d, e)
         sys.exit(1)
     shutil.move(clip, os.path.join(done, os.path.basename(clip)))
     if os.path.exists(txt):
@@ -1601,8 +1638,8 @@ def cmd_post_status(cfg, d):
     """Post only the teaser Story for the next queued clip. Nothing is moved."""
     if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
-    if os.path.exists(os.path.join(d["work"], ".paused")):
-        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    if is_paused(d):
+        return
     q = queue(cfg, d)
     if not q:
         log(d, "Queue empty: no rally clips in inprogress."); return
@@ -1618,8 +1655,7 @@ def cmd_post_status(cfg, d):
         post_stories(cfg, d, clip, meta, again)
     except Exception as e:
         log(d, f"   Story FAILED: {e}")
-        if "OAuthException" in str(e) or "blocked" in str(e).lower():
-            open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+        on_fail(d, e)
         sys.exit(1)
     log(d, "   Done. Clip stays in inprogress; run post-next to post the Reel.")
 
@@ -1703,8 +1739,8 @@ def cmd_post_play(cfg, d, n=1):
     """Post the next best play(s) from outputs/plays/inprogress as Stories, then move them to plays/posted."""
     if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
-    if os.path.exists(os.path.join(d["work"], ".paused")):
-        log(d, "Posting is paused after a Meta access error; see logs/instagram.log."); return
+    if is_paused(d):
+        return
     _, done = plays_dirs(cfg)
     for k in range(n):
         q = plays_queue(cfg)
@@ -1720,8 +1756,7 @@ def cmd_post_play(cfg, d, n=1):
             sid, _ = publish_story(cfg, story)
         except Exception as e:
             log(d, f"   Story FAILED: {e}")
-            if "OAuthException" in str(e) or "blocked" in str(e).lower():
-                open(os.path.join(d["work"], ".paused"), "w").write(str(e))
+            on_fail(d, e)
             sys.exit(1)
         for ext in (".mp4", ".jpg", ".json"):
             src = os.path.join(os.path.dirname(clip), name + ext)

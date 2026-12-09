@@ -132,7 +132,7 @@ ig-play: ## post the next best play as a Story (N=2 for two)
 	$(IG) post-play $(if $(filter command line,$(origin N)),$(N),1)
 
 ig-resume: ## clear the pause after fixing a token/blocked error
-	rm -f $(OUTPUTS)/.ig_work/.paused && echo "Instagram posting resumed"
+	rm -f $(OUTPUTS)/.ig_work/.paused $(OUTPUTS)/.ig_work/.backoff && echo "Instagram posting resumed"
 
 ##@ YouTube
 yt-auth: ## sign in to Google (needs a browser on this machine)
