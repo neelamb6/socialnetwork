@@ -6,7 +6,9 @@ inputs/ folder, and to download what is in there. Python standard library only.
   python3 upload_server.py            # http://<server-ip>:8088  (same Wi-Fi as the phone)
   make upload-server                  # same; cron @reboot keeps it running (crontab.server)
 
-Set a password first (in ig_config.env):   UPLOAD_PASSWORD=something-long
+Password (in ig_config.env):   UPLOAD_PASSWORD=something-long
+Without it the page is open, but only to devices on your own network (private IPs such as
+192.168.x.x / 10.x / 172.16-31.x, and Tailscale 100.64-127.x). Anyone on that Wi-Fi can use it.
 Optional:  UPLOAD_PORT=8088
 
 Uploads stream straight to disk as inputs/.<name>.part and get their real name only
@@ -231,7 +233,7 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  .btn{display:block;width:100%;padding:14px;font-size:17px;font-weight:600;border:0;border-radius:10px;
       background:#1f6feb;color:#fff;margin-top:10px;text-align:center;text-decoration:none;box-sizing:border-box}
  .btn.alt{background:#e8eef7;color:#12355b}
- .pick{border:2px dashed #9ab;border-radius:10px;padding:22px;text-align:center;color:#456}
+ .pick{display:block;border:2px dashed #9ab;border-radius:10px;padding:22px;text-align:center;color:#456}
  .row{display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-top:1px solid #eee;gap:8px}
  .row:first-child{border-top:0}
  .name{font-weight:600;word-break:break-all}.meta{color:#667;font-size:13px}
@@ -335,12 +337,13 @@ async function loadLog(){ const n=$('logname').value||'daily.log';
   if(!ACTS) await loadActs();
   const t=await (await fetch('/api/log?name='+encodeURIComponent($('logname').value||n),H())).text();
   $('logout').textContent=t; $('logout').scrollTop=1e9; }
-function show(){ if(pw){$('nav').style.display='flex';$('app').style.display='';$('login').style.display='none';load()} else {$('nav').style.display='none';$('login').style.display='';} }
+function show(){ $('nav').style.display='flex';$('app').style.display='';$('login').style.display='none';load(); }
+function needPw(){ ['app','ctl','logs','nav'].forEach(x=>$(x).style.display='none'); $('login').style.display=''; }
 function savePw(){ pw=$('pw').value; localStorage.setItem('pw',pw); show(); }
 function size(b){ return b>1e9?(b/1e9).toFixed(2)+' GB':(b/1e6).toFixed(0)+' MB'; }
 async function load(){
   const r=await fetch('/api/list',{headers:{'X-Password':pw}});
-  if(r.status==401){localStorage.removeItem('pw');pw='';['app','ctl','logs'].forEach(x=>$(x).style.display='none');show();return}
+  if(r.status==401){localStorage.removeItem('pw');pw='';needPw();return}
   const j=await r.json();
   $('all').href='/download-all?pw='+encodeURIComponent(pw);
   $('list').innerHTML=j.files.length?j.files.map(f=>`<div class="row"><div><div class="name">${f.name}</div>
@@ -378,6 +381,14 @@ class H(BaseHTTPRequestHandler):
         sys.stderr.write(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {self.client_address[0]}  {fmt % a}\n")
 
     def _authed(self):
+        if not PASSWORD:                               # open mode: home network only
+            import ipaddress
+            try:
+                ip = ipaddress.ip_address(self.client_address[0])
+                ip = ip.ipv4_mapped or ip if ip.version == 6 else ip
+                return ip.is_private or ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10")
+            except ValueError:
+                return False
         q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         given = self.headers.get("X-Password") or (q.get("pw") or [""])[0]
         return bool(PASSWORD) and hmac.compare_digest(given.encode(), PASSWORD.encode())
@@ -564,17 +575,8 @@ class H(BaseHTTPRequestHandler):
 
 def main():
     if not PASSWORD:
-        f = ig.CONFIG_FILE
-        if not os.path.exists(f):
-            why = f"{f} not found (Docker: CONFIG in .env must be the folder that holds ig_config.env)"
-        elif not os.access(f, os.R_OK):
-            why = f"{f} exists but this user (uid {os.getuid()}) can't read it (Docker: set PUID/PGID in .env to `id -u` / `id -g`)"
-        else:
-            keys = [l.split("=", 1)[0].strip() for l in open(f) if "=" in l and not l.strip().startswith("#")]
-            why = (f"{f} is readable ({len(keys)} settings: {', '.join(k for k in keys if 'TOKEN' not in k)}) "
-                   f"but has no UPLOAD_PASSWORD= line")
-        sys.exit(f"Upload page not started: {why}.\nAdd a line  UPLOAD_PASSWORD=something-long  to ig_config.env "
-                 f"(anyone on the network could upload otherwise).")
+        print("No UPLOAD_PASSWORD set: page is open to devices on your home network only "
+              "(add UPLOAD_PASSWORD=... to ig_config.env to require one).", flush=True)
     os.makedirs(INPUTS, exist_ok=True)
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
     print(f"Upload page: http://<this-server-ip>:{PORT}   (inputs: {INPUTS})", flush=True)

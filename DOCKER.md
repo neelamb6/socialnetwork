@@ -42,7 +42,7 @@ To build a small image without play detection, set `POSE=0` in `.env`. That imag
 
 ## Phone page: upload, controls, logs
 
-Open `http://<server-ip>:8088` on your phone and enter `UPLOAD_PASSWORD` from `ig_config.env`.
+Open `http://<server-ip>:8088` on your phone. With no `UPLOAD_PASSWORD` in `ig_config.env`, the page is open to devices on your home network only. Add `UPLOAD_PASSWORD=...` to require a password.
 
 | Tab | What you can do |
 |---|---|
