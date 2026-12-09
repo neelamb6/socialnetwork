@@ -32,7 +32,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
         ig-carousel-preview ig-carousel ig-animated ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
-        cron-show cron-install cron-remove update
+        cron-show cron-install cron-remove update day day-story day-status upload-server
 
 help: ## list all commands
 	@awk 'BEGIN{FS=":.*## "} /^##@/{printf "\n\033[1m%s\033[0m\n",substr($$0,5)} /^[a-zA-Z_-]+:.*## /{printf "  make %-20s %s\n",$$1,$$2}' $(MAKEFILE_LIST)
@@ -134,6 +134,16 @@ ig-play: ## post the next best play as a Story (N=2 for two)
 ig-resume: ## clear the pause after fixing a token/blocked error
 	rm -f $(OUTPUTS)/.ig_work/.paused $(OUTPUTS)/.ig_work/.backoff && echo "Instagram posting resumed"
 
+##@ Game day (daily.py)
+day: ## run the game-day steps now: rallies, plays, YouTube video, delete finished inputs
+	$(PY) $(REPO)/daily.py process
+day-story: ## post the next of today's 3 best plays as a Story
+	$(PY) $(REPO)/daily.py post-story
+day-status: ## each input video: rallies / plays / YouTube done?  today's Stories
+	$(PY) $(REPO)/daily.py status
+upload-server: ## phone upload page on http://<server-ip>:8088 (needs UPLOAD_PASSWORD)
+	$(PY) $(REPO)/upload_server.py
+
 ##@ YouTube
 yt-auth: ## sign in to Google (needs a browser on this machine)
 	$(YT) auth
@@ -159,7 +169,7 @@ cron-show: ## show current crontab
 
 cron-install: ## install crontab.server (replaces old volleyball lines, keeps other jobs)
 	@mkdir -p $(LOGS)
-	@( crontab -l 2>/dev/null | sed '/# >>> volleyball >>>/,/# <<< volleyball <<</d' | grep -vE 'ig_reels\.py|yt_posts\.py|run_volley_highlights\.sh'; \
+	@( crontab -l 2>/dev/null | sed '/# >>> volleyball >>>/,/# <<< volleyball <<</d' | grep -vE 'ig_reels\.py|yt_posts\.py|run_volley_highlights\.sh|daily\.py|upload_server\.py'; \
 	   echo "# >>> volleyball >>>"; sed -e 's|@REPO@|$(REPO)|g' -e 's|@LOGS@|$(LOGS)|g' -e 's|@PY@|$(PY)|g' -e 's|@MIN_RALLY@|$(MIN_RALLY)|g' $(REPO)/crontab.server $(if $(FLOCK),,| sed -E 's#/usr/bin/flock -[nw] ([0-9]+ )?/tmp/volley_detect\.lock ##'); \
 	   echo "# <<< volleyball <<<" ) | crontab -
 	@echo "Installed. Server time now: $$(date)"; crontab -l | sed -n '/# >>> volleyball/,/# <<< volleyball/p'

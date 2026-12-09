@@ -72,7 +72,8 @@ DEFAULTS = {
     "HASHTAGS": "#volleyball #beachvolleyball #rally #sandvolleyball #volleyballlife",
     "INTRO_SECONDS": "2.5",
     "COVER_ZOOM": "1.35",       # zoom toward the action on the cover (1.0 = full frame)
-    "CAROUSEL_SIZE": "10",      # photos per carousel post (Instagram allows 2-10)
+    "CAROUSEL_SIZE": "10",
+    "CAROUSEL_EVERY_DAYS": "3",   # cron runs post-carousel --if-due daily; posts every N days      # photos per carousel post (Instagram allows 2-10)
     "STORY_BEFORE_REEL": "0",   # 1 = post-next also posts the Story first (else use post-status)
     "STORY_SECONDS": "6",      # length of each highlight Story
     "STORY_MAX": "1",          # Stories per rally: only its best real play (0 plays = no Story)
@@ -1740,6 +1741,14 @@ def cmd_post_carousel(cfg, d):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
     if is_paused(d):
         return
+    if "--if-due" in sys.argv:                     # cron: only every CAROUSEL_EVERY_DAYS days
+        try:
+            last = json.load(open(os.path.join(d["work"], "history.json"))).get("last_carousel", "")
+        except Exception:
+            last = ""
+        every = int(cfg.get("CAROUSEL_EVERY_DAYS", "3"))
+        if last and (dt.date.today() - dt.date.fromisoformat(last[:10])).days < every:
+            log(d, f"Carousel: last one {last[:10]}, next in {every} days."); return
     wd = os.path.join(d["work"], "_carousel")
     mp = os.path.join(wd, "meta.json")
     meta = json.load(open(mp)) if os.path.exists(mp) else build_carousel(cfg, d)
@@ -1774,6 +1783,7 @@ def cmd_post_carousel(cfg, d):
     except Exception:
         hist = {}
     hist["carousel_clips"] = (hist.get("carousel_clips", []) + [p["clip"] for p in meta["photos"]])[-500:]
+    hist["last_carousel"] = dt.datetime.now().isoformat(timespec="seconds")
     json.dump(hist, open(hist_path, "w"))
     keep = os.path.join(d["posted"], "carousels", dt.datetime.now().strftime("%Y-%m-%d_%H%M"))
     shutil.copytree(wd, keep)

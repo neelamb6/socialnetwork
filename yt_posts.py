@@ -39,9 +39,9 @@ DEFAULTS = {
     "INPUTS_DIR": "",                  # empty = <OUTPUTS_DIR>/../inputs
     "YT_PRIVACY": "public",            # public | unlisted | private
     "YT_CATEGORY": "17",               # 17 = Sports
-    "YT_SHORTS_PER_DAY": "3",
+    "YT_SHORTS_PER_DAY": "10",
     "YT_VIDEOS_PER_DAY": "10",
-    "YT_SHORT_TIMES": "10,14,19",      # hours for the schedule
+    "YT_SHORT_TIMES": "8,9,11,12,14,15,17,18,20,21",      # hours for the schedule
     "YT_VIDEO_TIMES": "7,9,11,12,13,15,17,18,20,22",
     "YT_CHANNEL_TAGS": "volleyball,beach volleyball,sand volleyball,volleyball rally,volleyball highlights",
     "YT_INCLUDE_HIGHLIGHT_REELS": "0",

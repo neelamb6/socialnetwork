@@ -156,3 +156,15 @@ To also run the rally detector daily, add a cron line, e.g.
 ## Secrets
 `ig_config.env`, `yt_config.env`, `client_secret.json` and `yt_token.json` are git-ignored.
 Never commit them.
+
+## Game day (daily.py)
+
+1. Upload the day's videos to `inputs/` (phone: the upload page, `http://<server-ip>:8088`).
+2. Every 30 minutes `daily.py process` picks up finished uploads (any video in `inputs/` is that day's game),
+   cuts the rallies and best plays, uploads the full video to YouTube, and deletes the video from `inputs/`
+   once all three are done. The index is `outputs/.daily/index.json`; `make day-status` shows it.
+3. Stories: the best play of the day's 3 best rallies, one every 90 minutes or more (`daily.py post-story`).
+4. Reels 10 a day, YouTube Shorts 10 a day, a photo carousel every 3 days (see `crontab.server`).
+
+Upload page: set `UPLOAD_PASSWORD=...` in `ig_config.env`, then `make cron-install` (starts it at boot and
+restarts it if it stops) or run `make upload-server`. From the phone: same Wi-Fi, open `http://<server-ip>:8088`.
