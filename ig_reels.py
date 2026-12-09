@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ig_reels.py - post volleyball rally clips to Instagram as Reels, 5 per day.
+ig_reels.py - post volleyball rally clips to Instagram as Reels, 10 per day.
 
 For each clip in outputs/inprogress (oldest first):
   1. A cover artwork is made from a frame of the rally using one of 8 local
@@ -62,8 +62,8 @@ DEFAULTS = {
     "GRAPH_HOST": "https://graph.facebook.com",
     "GRAPH_VERSION": "v25.0",
     "OUTPUTS_DIR": os.path.join(os.path.dirname(HERE), "artifacts", "volleyball", "outputs"),
-    "POSTS_PER_DAY": "5",
-    "POST_TIMES": "09:00,12:00,15:00,18:00,21:00",
+    "POSTS_PER_DAY": "10",
+    "POST_TIMES": "08:00,09:00,10:30,12:00,13:30,15:00,16:30,18:00,19:30,21:00",
     "CLIP_PATTERN": "_rally_",          # only files containing this are posted
     "INCLUDE_HIGHLIGHT_REELS": "0",
     "SHARE_TO_FEED": "1",

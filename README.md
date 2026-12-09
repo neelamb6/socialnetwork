@@ -57,7 +57,7 @@ python3 ig_reels.py post-status          # highlight Stories for the next rally
 python3 ig_reels.py preview-carousel     # best dive/smash photos from the next clips
 python3 ig_reels.py post-carousel
 python3 ig_reels.py post-animated        # next video in outputs/animated/inprogress
-python3 ig_reels.py install-schedule     # 5 Reels a day (macOS launchd)
+python3 ig_reels.py install-schedule     # 10 Reels a day (macOS launchd)
 ```
 Clips are posted untouched (original quality and colors). Covers are 9:16 with the
 title and action inside the center 3:4 area so they look right on the profile grid.
