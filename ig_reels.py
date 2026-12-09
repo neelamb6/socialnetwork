@@ -88,6 +88,8 @@ FONT_CANDIDATES = [
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
     "/System/Library/Fonts/Helvetica.ttc",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
 ]
 
 STYLES = [
@@ -280,6 +282,42 @@ def probe(cfg, path):
     if rot and abs(int(rot[1])) in (90, 270):
         w, h = h, w
     return dur, w, h
+
+
+def ig_unsafe(cfg, path):
+    """Why Instagram would refuse this file as a Reel ('' when it is fine)."""
+    r = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-i", path], stderr=subprocess.PIPE, stdout=subprocess.PIPE)
+    t = r.stderr.decode(errors="ignore")
+    _, w, h = probe(cfg, path)
+    why = []
+    if max(w, h) > 1920:
+        why.append(f"{w}x{h} is too big")
+    m = re.search(r"Video:.*?([\d.]+) fps", t)
+    if m and float(m[1]) > 60.5:
+        why.append(f"{float(m[1]):.0f} fps")
+    m = re.search(r"bitrate: (\d+) kb/s", t)
+    if m and int(m[1]) > 24000:
+        why.append(f"{int(m[1]) // 1000} Mbit/s")
+    return ", ".join(why)
+
+
+def make_ig_safe(cfg, d, src, out):
+    """Over Instagram's Reels limits (longest side over 1920 px, over 60 fps or about
+    25 Mbit/s), Instagram fails with a bare "ERROR". Scale down only, colours untouched."""
+    why = ig_unsafe(cfg, src)
+    _, w, h = probe(cfg, src)
+    k = min(1.0, 1920 / max(w, h))
+    w, h = int(w * k) // 2 * 2, int(h * k) // 2 * 2
+    log(d, f"   {os.path.basename(src)}: {why}; making a {w}x{h} copy Instagram accepts")
+    tmp = out + ".tmp.mp4"
+    ff(cfg, "-i", src, "-map", "0:v:0", "-map", "0:a:0?",
+       "-vf", f"scale={w}:{h}:flags=lanczos,fps='min(source_fps,60)'",
+       "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-maxrate", "20M", "-bufsize", "40M",
+       "-pix_fmt", "yuv420p", "-profile:v", "high",
+       "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", tmp)
+    if os.path.exists(out):
+        os.remove(out)                     # may be a hard link to the original clip: never write into it
+    os.replace(tmp, out)
 
 
 def is_hlg(cfg, path):
@@ -536,8 +574,8 @@ def build(cfg, d, clip, force=False):
 
     dur, w, h = probe(cfg, clip)
     # Instagram: max 1920 px wide. Keep landscape, even dimensions.
-    if w > 1920:
-        h = int(h * 1920 / w); w = 1920
+    if max(w, h) > 1920:
+        k = 1920 / max(w, h); w, h = int(w * k), int(h * k)
     w -= w % 2; h -= h % 2
 
     style = random.choice(STYLES)
@@ -729,6 +767,8 @@ def build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok,
            "-profile:v", "high", "-color_primaries", "bt709", "-color_trc", "bt709",
            "-colorspace", "bt709", "-color_range", "tv",
            "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-movflags", "+faststart", reel)
+    elif ig_unsafe(cfg, clip):
+        make_ig_safe(cfg, d, clip, reel)
     else:
         try:
             os.link(clip, reel)          # same file, no copy, no quality change
@@ -974,6 +1014,8 @@ class _Tunnel:
             raise RuntimeError("cloudflared not installed. Mac: brew install cloudflared | Ubuntu: see README")
         sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
 
+        served = self.served = {"bytes": 0, "hits": 0}
+
         class Quiet(http.server.SimpleHTTPRequestHandler):
             """Static files with HTTP Range support (Instagram downloads in chunks)."""
             def log_message(self, *a):
@@ -1010,47 +1052,72 @@ class _Tunnel:
                 return f
 
             def copyfile(self, src, dst):
+                is_reel = self.path.split("?")[0].endswith("reel.mp4")
+                if is_reel:
+                    served["hits"] += 1
                 n = getattr(self, "_remaining", None)
-                if n is None:
-                    return super().copyfile(src, dst)
-                while n > 0:
-                    b = src.read(min(65536, n))
+                while n is None or n > 0:
+                    b = src.read(65536 if n is None else min(65536, n))
                     if not b:
                         break
-                    dst.write(b); n -= len(b)
+                    dst.write(b)
+                    if is_reel:
+                        served["bytes"] += len(b)
+                    if n is not None:
+                        n -= len(b)
         handler = functools.partial(Quiet, directory=folder)
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        why = "no link"
+        for tries in range(3):                     # quick tunnels sometimes fail to start: try again
+            if tries:
+                time.sleep(15)
+            ok, why = self._start(exe, port)
+            if ok:
+                break
+            self._stop_proc()
+        else:
+            self.close()
+            raise RuntimeError(f"could not start temporary link (cloudflared: {why})")
+        time.sleep(8)  # let the public hostname propagate before Instagram fetches
+
+    def _start(self, exe, port):
         self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        self.url, t0 = None, time.time()
+        self.url, last, t0 = None, [], time.time()
         while time.time() - t0 < 60 and not self.url:
             line = self.proc.stderr.readline()
+            if not line and self.proc.poll() is not None:
+                break
+            if " ERR " in line or "error" in line.lower():
+                last.append(line.strip()[-160:])
             m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
             if m:
                 self.url = m.group(0)
         if not self.url:
-            self.close(); raise RuntimeError("could not start temporary link (cloudflared)")
+            return False, (last[-1] if last else "no link given within 60 s")
         # wait until cloudflared reports the tunnel is connected (don't DNS-probe the
         # new hostname locally: an early miss gets cached by macOS for minutes)
-        t0, ready = time.time(), False
+        t0 = time.time()
         while time.time() - t0 < 90:
             line = self.proc.stderr.readline()
             if not line and self.proc.poll() is not None:
                 break
             if "Registered tunnel connection" in line or "Connection registered" in line:
-                ready = True
-                break
-        threading.Thread(target=lambda: [None for _ in self.proc.stderr], daemon=True).start()
-        if not ready:
-            self.close(); raise RuntimeError("temporary link did not connect (cloudflared)")
-        time.sleep(8)  # let the public hostname propagate before Instagram fetches
+                __import__("threading").Thread(target=lambda p=self.proc: [None for _ in p.stderr], daemon=True).start()
+                return True, ""
+            if " ERR " in line:
+                last.append(line.strip()[-160:])
+        return False, (last[-1] if last else "link did not connect")
 
-    def close(self):
+    def _stop_proc(self):
         try:
-            self.proc.terminate()
+            self.proc.terminate(); self.proc.wait(5)
         except Exception:
             pass
+
+    def close(self):
+        self._stop_proc()
         try:
             self.httpd.shutdown()
         except Exception:
@@ -1083,7 +1150,18 @@ def _publish_via_tunnel_once(cfg, meta):
         c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
             "media_type": "REELS", "video_url": f"{tun.url}/reel.mp4", "cover_url": f"{tun.url}/cover.jpg",
             "caption": meta["caption"], "share_to_feed": "true" if cfg["SHARE_TO_FEED"] == "1" else "false"})
-        return wait_and_publish(cfg, c["id"], on_finished=tun.close)
+        try:
+            return wait_and_publish(cfg, c["id"], on_finished=tun.close)
+        except RuntimeError as e:
+            if "processing failed" in str(e) or "timed out" in str(e):
+                size = os.path.getsize(meta["reel"])
+                got = tun.served["bytes"]
+                hint = ("Instagram never downloaded the video: link problem"
+                        if not tun.served["hits"] else
+                        f"Instagram downloaded {got / 1e6:.0f} of {size / 1e6:.0f} MB"
+                        + (": file problem" if got >= size else ": download broke off"))
+                raise RuntimeError(f"{e} ({hint})")
+            raise
     finally:
         tun.close()
 
@@ -1118,6 +1196,8 @@ def cmd_post_next(cfg, d):
                     raise
                 log(d, f"   Story failed ({e}); posting the Reel anyway")
         # the clip stays in inprogress until the Reel itself is published
+        if ig_unsafe(cfg, meta["reel"]):
+            make_ig_safe(cfg, d, meta["reel"], meta["reel"])
         mid, link = publish(cfg, meta)
         base = os.path.splitext(os.path.basename(clip))[0]
         shutil.move(clip, os.path.join(d["posted"], os.path.basename(clip)))
@@ -1389,15 +1469,34 @@ def still_frame(cfg, clip, t):
     return img
 
 
+_FONT_PATH = []
+
+
 def _font(size):
+    """Bold TrueType font for titles. Mac fonts first, then whatever bold font Linux has."""
     from PIL import ImageFont
-    for p in ("/System/Library/Fonts/Supplemental/Arial Black.ttf",
-              "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
-              "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-              "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf"):
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
-    return ImageFont.load_default()
+    if not _FONT_PATH:
+        import glob
+        picks = ["/System/Library/Fonts/Supplemental/Arial Black.ttf",
+                 "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
+                 "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                 "/usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf",
+                 "/usr/share/fonts/truetype/noto/NotoSans-Black.ttf",
+                 "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+                 "/usr/share/fonts/truetype/ubuntu/Ubuntu-BI.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                 "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf"]
+        picks += sorted(glob.glob("/usr/share/fonts/**/*Bold*.ttf", recursive=True))
+        picks += sorted(glob.glob("/usr/share/fonts/**/*.ttf", recursive=True))
+        _FONT_PATH.append(next((p for p in picks if os.path.exists(p)), None))
+    if _FONT_PATH[0]:
+        return ImageFont.truetype(_FONT_PATH[0], size)
+    try:
+        return ImageFont.load_default(size)        # Pillow 10.1+: scalable built-in font
+    except TypeError:
+        raise RuntimeError("no TrueType font found for titles. Ubuntu: sudo apt install fonts-dejavu-core")
 
 
 def _text_png(text, size, color, maxw):
