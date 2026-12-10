@@ -514,7 +514,7 @@ def ai_caption(cfg, frames, length_s, title):
     return t
 
 
-def pick_fresh(d, key, options, avoid_words=0):
+def pick_fresh(d, key, options, avoid_words=0, save=True):
     """Pick an option not used before until every option has been used (history in work dir).
     avoid_words=N: also skip options sharing a main word with the last N picks."""
     hist_path = os.path.join(d["work"], "history.json")
@@ -534,8 +534,9 @@ def pick_fresh(d, key, options, avoid_words=0):
     age = {o: (len(used) - 1 - used[::-1].index(o) if o in used else -1) for o in fresh}
     oldest = min(age.values())
     choice = random.choice([o for o in fresh if age[o] == oldest] if oldest >= 0 else fresh)
-    hist[key] = (used + [choice])[-400:]
-    json.dump(hist, open(hist_path, "w"))
+    if save:
+        hist[key] = (used + [choice])[-400:]
+        json.dump(hist, open(hist_path, "w"))
     return choice
 
 
@@ -563,6 +564,122 @@ def title_pngs(wd, title, sub, maxw=820, size=150):
     _text_png(title, size, (255, 255, 255, 255), maxw).save(t1)
     _text_png(sub, size * 72 // 150, (255, 216, 77, 255), maxw).save(t2)
     return t1, t2
+
+
+# ---------------------------------------------------------------- Reel captions (play-aware)
+# hook (matches the Reel's best play, else the rally) + sometimes a closer + rotating hashtags.
+# Nothing repeats until its whole list has been used; hooks also avoid recent main words.
+HOOKS = {
+    "smash": [
+        "The set was a question. The swing was the answer.",
+        "Sent straight to the shadow realm.",
+        "That swing had a personal grudge.",
+        "Ball went down like it owed rent.",
+        "Approach, jump, regret for everyone on the other side.",
+        "{s} seconds of patience, one second of violence.",
+        "The defense saw it coming. The defense did nothing. Smart.",
+        "Some sets beg to be crushed. This one got its wish.",
+        "Arm swing loaded, sand reloaded.",
+        "Somebody check if the ball is okay.",
+        "Quiet rally. Loud ending.",
+        "Hit it like the net insulted the family.",
+    ],
+    "block": [
+        "Rejected. Return to sender.",
+        "Not in this house. Not on this sand.",
+        "Built a wall and charged no rent.",
+        "The spike had plans. The block had other plans.",
+        "Hands up, ball down, egos bruised.",
+        "That's not a block, that's a restraining order.",
+        "Swing all you want. The net is closed tonight.",
+        "Denied at the door, no ID check needed.",
+        "Tell the hitter it's not personal. (It's personal.)",
+        "Two hands, one message: nope.",
+    ],
+    "dive": [
+        "Full layout, zero hesitation.",
+        "Gravity said no. The dive said watch me.",
+        "Sand in places sand should never be. Worth it.",
+        "Laid out like the court was a mattress.",
+        "That ball had one second to live. Not today.",
+        "Who needs a clean jersey anyway?",
+        "Dove in like the sand was a pool.",
+        "Commitment level: fully horizontal.",
+        "The sand took the hit so the point could live.",
+        "Flying lessons, free of charge.",
+    ],
+    "dig": [
+        "Hard drive? Soft hands.",
+        "That spike was supposed to end it. Plot twist.",
+        "Dug it up like there was treasure under there.",
+        "Reaction time: suspicious.",
+        "Platform locked, ball up, rally alive.",
+        "Defense doesn't trend. It just wins.",
+        "They swung for the highlight. We dug it instead.",
+        "If it's up, it's alive. And it's up.",
+        "Spiked at full speed, sent back with manners.",
+        "The dig nobody saw coming, including the digger.",
+    ],
+    "rally": [
+        "{s} seconds. Two teams. Zero chill.",
+        "This point had a beginning, a middle and a sequel.",
+        "Grab a snack, this rally takes a while.",
+        "Legs: gone. Lungs: gone. Will to win: very much here.",
+        "Every touch said 'not yet.'",
+        "{s} seconds of nobody blinking.",
+        "Volleyball, but make it a marathon.",
+        "Rec league? This felt like the finals.",
+        "Back and forth until someone finally blinked.",
+        "We should have charged admission for this one.",
+        "Chaos, but organized.",
+        "The ball got more air time than a pilot.",
+        "That's {s} seconds you won't get back. You're welcome.",
+        "Nobody wanted to be the one who let it drop.",
+    ],
+}
+HOOKS_NIGHT = ["Floodlights on, excuses off.", "After dark, the sand gets serious.",
+               "Night shift on the sand.", "The moths watched. Nobody blinked."]
+HOOKS_DAY = ["Sunscreen on, mercy off.", "Hot sand, cold-blooded finish.", "Broad daylight, zero mercy."]
+CLOSERS = [
+    "Wait for {at}.", "Watch {at} on repeat.", "The good part is at {at}.",
+    "Rate it 1 to 10.", "Tag the teammate who'd make this play.", "Which touch saved it?",
+    "Sound on.", "Would you have gotten this one?", "Send this to whoever says beach volleyball is easy.",
+    "Run it back?", "Be honest, you replayed it.", "Drop your score in the comments.",
+    "Who's on your squad next week?", "Save this for your next pregame hype.",
+    "_", "__", "___",                                    # = no closer (keeps some captions short)
+]
+KIND_TAGS = {"smash": ["#volleyballspike", "#spike"], "block": ["#volleyballblock", "#blockparty"],
+             "dive": ["#volleyballdive", "#hustle"], "dig": ["#volleyballdig", "#defensewins"],
+             "rally": ["#longrally", "#rallytime"]}
+EXTRA_TAGS = ["#sandvolleyball", "#volleyballlife", "#volleyballplayer", "#volleyballhighlights",
+              "#volleyballseason", "#reclevelvolleyball", "#beachlife", "#volleyballislife", "#teamwork"]
+
+
+def _at(t):
+    t = int(round(float(t)))
+    return f"{t // 60}:{t % 60:02d}"
+
+
+def reel_caption(cfg, d, meta, save=True):
+    """Creative caption for a Reel: hook for its best play (or the rally), maybe a closer, fresh tags.
+    save=False: preview only (doesn't use up the pick)."""
+    plays = meta.get("plays") or []
+    kind = plays[0]["kind"] if plays and plays[0].get("kind") in HOOKS else "rally"
+    night = meta.get("night")
+    if night is None and meta.get("cover") and os.path.exists(meta["cover"]):
+        night = is_night(meta["cover"])
+    pool = HOOKS[kind] + ((HOOKS_NIGHT if night else HOOKS_DAY) if kind == "rally" else [])
+    s_ = f"{float(meta.get('duration') or 0):.0f}"
+    hook = pick_fresh(d, f"hook_{kind}", pool, avoid_words=3, save=save).format(s=s_)
+    closers = [c for c in CLOSERS if "{at}" not in c or plays]
+    close = pick_fresh(d, "closer", closers, save=save)
+    close = "" if close.startswith("_") else close.format(at=_at(plays[0]["t"]) if plays else "")
+    core = cfg["HASHTAGS"].split()
+    tags = core[:2] + KIND_TAGS[kind][:1] + (["#nightvolleyball"] if night else [])
+    extra = [t for t in EXTRA_TAGS + core[2:] if t not in tags]
+    tags += [pick_fresh(d, "tag_a", extra, save=save)]
+    tags += [pick_fresh(d, "tag_b", [t for t in extra if t not in tags], save=save)]
+    return f"{hook} {close}".strip() + "\n\n" + " ".join(dict.fromkeys(tags))
 
 
 def local_caption(d, length_s, night=False):
@@ -626,6 +743,7 @@ def build(cfg, d, clip, force=False):
 
     if cfg["VIDEO_MODE"] == "original":
         meta = build_cover_only(cfg, d, clip, wd, meta_path, art, title, sub, style, ai_ok, caption, dur, w, h)
+        meta["night"] = night; json.dump(meta, open(meta_path, "w"), indent=2)
         if keep:
             meta.update(keep); json.dump(meta, open(meta_path, "w"), indent=2)
         return meta
@@ -1324,6 +1442,11 @@ def cmd_post_next(cfg, d):
                 if "OAuthException" in str(e) or "blocked" in str(e).lower():
                     raise
                 log(d, f"   Story failed ({e}); posting the Reel anyway")
+        if not cfg["GEMINI_API_KEY"] and not meta.get("caption_final"):
+            meta["caption"] = reel_caption(cfg, d, meta)
+            meta["caption_final"] = True               # a retry keeps the same caption
+            json.dump(meta, open(os.path.join(os.path.dirname(meta["reel"]), "meta.json"), "w"), indent=2)
+            log(d, f"   caption: {meta['caption'].splitlines()[0]}")
         # the clip stays in inprogress until the Reel itself is published
         if ig_unsafe(cfg, meta["reel"]):
             make_ig_safe(cfg, d, meta["reel"], meta["reel"])
@@ -1355,7 +1478,8 @@ def cmd_preview(cfg, d, n):
         print(f"Building {os.path.basename(clip)} ...")
         m = build(cfg, d, clip, force=True)
         print(f"   title:   {m['title']}   style: {m['style']}")
-        print(f"   caption: {m['caption'].splitlines()[0]}")
+        cap = m["caption"] if cfg["GEMINI_API_KEY"] else reel_caption(cfg, d, m, save=False)
+        print("   caption: " + cap.replace("\n\n", "  |  "))
         print(f"   reel:    {m['reel']}  ({m['duration']}s, {m['size_mb']} MB)")
         print(f"   cover:   {m['cover']}")
 
