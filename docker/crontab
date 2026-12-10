@@ -18,6 +18,10 @@ K=/app/artifacts/volleyball/outputs/.locks
 30 9,12,15,18,21 * * * flock -n $K/ig.lock python3 $SN/ig_reels.py post-next >> $L/ig_reels.log 2>&1
 # Photo carousel (dives + smashes): checked daily, posts once every 3 days (CAROUSEL_EVERY_DAYS)
 5 19 * * * flock -n $K/ig.lock python3 $SN/ig_reels.py post-carousel --if-due >> $L/ig_reels.log 2>&1
+# Animated videos (free Wan 2.2 model on Hugging Face, needs HF_TOKEN): make 1 a day from a best play;
+# later runs only retry if the free GPU time was used up. Posted as a Reel at 16:15.
+15 2,8,14 * * * flock -n $K/anim.lock python3 $SN/animate.py make >> $L/animate.log 2>&1
+15 16 * * * flock -n $K/ig.lock python3 $SN/ig_reels.py post-animated >> $L/ig_reels.log 2>&1
 # YouTube Shorts: 10 a day
 15 8,11,14,17,20 * * * flock -n $K/yt.lock python3 $SN/yt_posts.py post-short >> $L/youtube.log 2>&1
 45 9,12,15,18,21 * * * flock -n $K/yt.lock python3 $SN/yt_posts.py post-short >> $L/youtube.log 2>&1

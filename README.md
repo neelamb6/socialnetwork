@@ -20,6 +20,7 @@ volleyball/
 |---|---|
 | `volley_highlights.py` | Tracks the ball and cuts long rallies (20 s+, starting with the serve) into `<video>_rally_XX.mp4` |
 | `run_volley_highlights.sh` | Runs the detector on every video in `inputs/` and writes clips to `outputs/inprogress/` |
+| `animate.py` | Animated videos from best plays with the free Wan 2.2 model (Hugging Face), 1 a day |
 | `ig_reels.py` | Instagram poster: Reels, highlight Stories, photo carousels, animated Reels, daily schedule |
 | `yt_posts.py` | YouTube poster: full videos from `inputs/`, Shorts from rally clips, daily schedule |
 | `best_plays.py` | Finds the best single plays (smash, block, dive, saved dig) in full input videos and cuts 5-6 s clips into `outputs/plays/inprogress/` |

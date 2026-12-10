@@ -100,6 +100,7 @@ def _sh(*a):
 
 # id: (group, label, what it does, command, lock or None, posts something?)
 ACTIONS = {
+    "anim-status":      ("Check", "Animated videos", "token, plays to use, made today, waiting to post", _sh("animate.py", "status"), None, False),
     "ig-status":        ("Check", "Instagram status", "queue, posts today, token check", _sh("ig_reels.py", "status"), None, False),
     "yt-status":        ("Check", "YouTube status", "Shorts/videos waiting, uploads today, sign-in", _sh("yt_posts.py", "status"), None, False),
     "day-status":       ("Check", "Game day status", "each input video: rallies / plays / YouTube done, today's Stories", _sh("daily.py", "status"), None, False),
@@ -110,17 +111,19 @@ ACTIONS = {
     "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), "ig", False),
     "preview-short":    ("Preview (posts nothing)", "Next YouTube Short", "builds the vertical Short", _sh("yt_posts.py", "preview-short"), "yt", False),
     "day":              ("Process", "Run game day now", "rallies + best plays for new inputs, YouTube video, delete finished inputs", _sh("daily.py", "process"), "detect", True),
+    "preview-anim":     ("Process", "Make an animated video", "free AI model animates your best smash / block / dive (about 1 a day)", _sh("animate.py", "make", "1"), "anim", False),
     "detect":           ("Process", "Cut rallies only", "new videos in inputs -> rally clips in inprogress", ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh")], "detect", False),
     "plays":            ("Process", "Cut best plays only", "smash / block / dive clips from new inputs", _sh("best_plays.py"), "detect", False),
     "post-reel":        ("Post now", "Post a Reel", "next rally with a real play (counts toward 10/day)", _sh("ig_reels.py", "post-next"), "ig", True),
     "post-status":      ("Post now", "Post a Reel Story", "best play of the next Reel that has no Story yet", _sh("ig_reels.py", "post-status"), "ig", True),
     "post-story":       ("Post now", "Post a game-day Story", "next of today's 3 best plays (skips the 90 min wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
+    "post-animated":    ("Post now", "Post an animated Reel", "next AI video from animated/inprogress", _sh("ig_reels.py", "post-animated"), "ig", True),
     "post-carousel":    ("Post now", "Post the carousel", "dive/smash photo post now (ignores the every-3-days rule)", _sh("ig_reels.py", "post-carousel"), "ig", True),
     "post-short":       ("Post now", "Post a YouTube Short", "next rally as a Short (counts toward 10/day)", _sh("yt_posts.py", "post-short"), "yt", True),
     "post-video":       ("Post now", "Upload a full video", "next full game video from inputs to YouTube", _sh("yt_posts.py", "post-video"), "yt", True),
     "ig-resume":        ("Fix", "Resume Instagram", "clear the pause after a token / limit error", None, None, False),
 }
-LOGS = ["daily.log", "instagram.log", "youtube.log", "daily_cron.log", "ig_reels.log", "upload.log"]
+LOGS = ["daily.log", "instagram.log", "youtube.log", "daily_cron.log", "ig_reels.log", "animate.log", "upload.log"]
 MEDIA = (".mp4", ".mov", ".jpg", ".jpeg", ".png")
 JOBS, JLOCK = {}, threading.Lock()
 
@@ -171,7 +174,7 @@ def _run(j, cmd, lock):
 
 
 SHOW = re.compile(r"(/reel\.mp4|/cover\.jpg|/story_\d+\.mp4|_short\.mp4|play_story_preview\.mp4|"
-                  r"/_carousel/photo_\d+\.jpg|/thumb\.jpg)$")
+                  r"/_carousel/photo_\d+\.jpg|/thumb\.jpg|/animated/inprogress/[^/]+_ai\.mp4)$")
 
 
 def job_files(j, text):
@@ -228,6 +231,8 @@ JOB_NAMES = [   # (text in the cron command, label, what it does)
     ("daily.py post-story", "Game-day Story", "the game day's 3 best plays, at least 90 min apart"),
     ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally with a real play"),
+    ("animate.py make", "Make animated video", "free AI model animates a best play (1 a day; later runs retry if the free time ran out)"),
+    ("post-animated", "Animated Reel", "next AI video from animated/inprogress"),
     ("post-carousel", "Photo carousel", "dives + smashes, posts once every 3 days"),
     ("yt_posts.py post-short", "YouTube Short", "next rally as a vertical Short"),
     ("yt_posts.py post-video", "YouTube video", "next full game video"),
@@ -337,6 +342,9 @@ def progress():
                         "note": f"last {last[:10]}"})
         else:
             out.append({"name": "Carousel", "value": "due today", "note": "none posted yet"})
+        ad = os.path.join(OUT, "animated", "inprogress")
+        nw = len([f for f in os.listdir(ad) if f.lower().endswith(VIDEO_EXT)]) if os.path.isdir(ad) else 0
+        out.append({"name": "Animated videos", "value": str(nw), "note": "waiting to post (1 a day at 4:15 PM)"})
         for f, why in ((".paused", "PAUSED after a Meta access error (Controls > Resume Instagram)"),
                        (".backoff", "waiting out an Instagram rate limit (about 1 hour)")):
             if os.path.exists(os.path.join(d["work"], f)):

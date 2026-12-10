@@ -24,7 +24,7 @@ RUN ARCH="${TARGETARCH:-$(dpkg --print-architecture)}" \
       "https://github.com/aptible/supercronic/releases/download/${SUPERCRONIC}/supercronic-linux-${ARCH}" \
  && chmod +x /usr/local/bin/cloudflared /usr/local/bin/supercronic
 
-RUN pip install numpy pillow
+RUN pip install numpy pillow gradio_client
 # Pose + ball detector (CPU build of torch: works on any server, no NVIDIA driver needed)
 RUN if [ "$POSE" = "1" ]; then \
       pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu \

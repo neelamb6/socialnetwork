@@ -19,6 +19,8 @@ The image holds only the code and tools. Your videos and your secrets stay on th
 | 10 a day, 8:00-21:30 | Instagram Reels (30 in 3 days) |
 | 10 a day, 8:15-21:45 | YouTube Shorts (30 in 3 days) |
 | 19:05 every day | Photo carousel of dives and smashes, posted only once every 3 days |
+| 2:15 (retries 8:15, 14:15) | Make 1 animated video from a best play with the free Wan 2.2 model (`animate.py make`) |
+| 16:15 every day | Post the next animated video as a Reel (`ig_reels.py post-animated`) |
 
 ## Server setup (once)
 
@@ -112,3 +114,19 @@ Run the scheduler on only one machine at a time. Otherwise both machines post.
 - Inside the containers, paths are always `/app/artifacts/volleyball/...`. An `OUTPUTS_DIR` line in `ig_config.env` is ignored there.
 - The pose detector runs on the CPU, so the GTX 950M is not needed and no NVIDIA driver is required.
 - To go back to the host cron: `make docker-down && make cron-install`.
+
+## Animated videos (free)
+
+`animate.py` takes the best smash, block, dive or dig from `outputs/plays`, uses the frame just before
+the contact, and has the free Wan 2.2 model on Hugging Face animate it (about 3.5 s, smoothed to 30 fps
+at 720p). The clip and a caption go to `outputs/animated/inprogress`; the schedule posts one a day.
+
+1. Make a free account at huggingface.co, then a token at https://huggingface.co/settings/tokens
+   (type "Read").
+2. Add it to `ig_config.env`: `HF_TOKEN=hf_...`
+3. Rebuild once (the image needs `gradio_client`): `docker compose up -d --build`
+4. Try it: `./dock make anim-status`, then `./dock make anim` (or Controls > Make an animated video).
+
+A free account has about 5 GPU minutes a day, which is about one clip. When it runs out, the run stops
+and the next scheduled run tries again. Each play is animated only once. Your own videos also work:
+drop any `.mp4` (and a `.txt` caption) into `outputs/animated/inprogress`.

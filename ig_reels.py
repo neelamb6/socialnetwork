@@ -1868,7 +1868,7 @@ def cmd_post_animated(cfg, d):
     name = os.path.splitext(os.path.basename(clip))[0]
     txt = os.path.join(inp, name + ".txt")
     line = open(txt).read().strip() if os.path.exists(txt) else pick_fresh(d, "anim_caption", ANIM_CAPTIONS)
-    caption = f"{line}\n\nAI animation \u2022 {ANIM_TAGS}"
+    caption = line if "#" in line else f"{line}\n\nAI animation \u2022 {ANIM_TAGS}"
     wd = os.path.join(d["work"], "anim_" + name)
     os.makedirs(wd, exist_ok=True)
     reel = os.path.join(wd, "reel.mp4")

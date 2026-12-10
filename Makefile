@@ -32,7 +32,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
 .PHONY: help setup setup-pose check status queue logs \
         detect detect-force detect-one detect-list \
         ig-status ig-preview ig-reel ig-stories ig-stories-again \
-        ig-carousel-preview ig-carousel ig-animated ig-resume \
+        ig-carousel-preview ig-carousel ig-animated anim anim-status ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
         cron-show cron-install cron-remove update day day-story day-status upload-server \
@@ -128,6 +128,12 @@ ig-carousel: ## post the photo carousel
 
 ig-animated: ## post next video from outputs/animated/inprogress
 	$(IG) post-animated
+
+anim: ## make an animated video from a best play (free Wan 2.2 model, needs HF_TOKEN)
+	$(PY) $(REPO)/animate.py make
+
+anim-status: ## animated videos: token, plays to use, made today, waiting
+	$(PY) $(REPO)/animate.py status
 
 ig-play-preview: ## build the next best-play Story (no posting)
 	$(IG) preview-play
