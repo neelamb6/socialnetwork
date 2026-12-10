@@ -344,7 +344,7 @@ def progress():
             out.append({"name": "Carousel", "value": "due today", "note": "none posted yet"})
         ad = os.path.join(OUT, "animated", "inprogress")
         nw = len([f for f in os.listdir(ad) if f.lower().endswith(VIDEO_EXT)]) if os.path.isdir(ad) else 0
-        out.append({"name": "Animated videos", "value": str(nw), "note": "waiting to post (1 a day at 4:15 PM)"})
+        out.append({"name": "Animated videos", "value": str(nw), "note": "waiting to post (by hand: Controls > Post an animated Reel)"})
         for f, why in ((".paused", "PAUSED after a Meta access error (Controls > Resume Instagram)"),
                        (".backoff", "waiting out an Instagram rate limit (about 1 hour)")):
             if os.path.exists(os.path.join(d["work"], f)):

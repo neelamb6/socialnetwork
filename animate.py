@@ -3,7 +3,7 @@
 
   python3 animate.py make [N]     make up to N new clips (default ANIM_PER_DAY) -> outputs/animated/inprogress
   python3 animate.py status       free model, token, plays to use, clips made today
-  python3 ig_reels.py post-animated   posts the next one as a Reel (scheduled once a day)
+  python3 ig_reels.py post-animated   posts the next one as a Reel (not scheduled yet: by hand)
 
 How it works
   1. Picks the best smash / block / dive / dig from outputs/plays (best_plays.py), highest score first,
@@ -14,7 +14,7 @@ How it works
   4. Smooths it to 30 fps, scales it to 720p, and saves it with a fresh caption (.txt) next to it.
 
 Free limits: a free Hugging Face account gets about 5 GPU minutes a day, which is roughly ONE clip.
-When the quota is used up the run stops quietly and the next scheduled run tries again.
+When the quota is used up the run stops quietly; try again later.
 
 Settings (ig_config.env)
   HF_TOKEN=hf_...        free token from https://huggingface.co/settings/tokens (type: Read). Needed:
@@ -189,7 +189,7 @@ def cmd_make(n=None):
             try:
                 raw, space = generate(cfg, img, prompt)
             except Quota as e:
-                ig.log(d, f"   free GPU time used up for now ({e}); the next scheduled run tries again"); break
+                ig.log(d, f"   free GPU time used up for now ({e}); try again later"); break
             except Exception as e:
                 idx["fails"][name] = idx["fails"].get(name, 0) + 1
                 json.dump(idx, open(p, "w"), indent=2)

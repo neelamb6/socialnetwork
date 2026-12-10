@@ -13,10 +13,6 @@ PATH=/usr/local/bin:/usr/bin:/bin:/home/samba/.local/bin
 30 9,12,15,18,21 * * * @PY@ @REPO@/ig_reels.py post-next >> @LOGS@/ig_reels.log 2>&1
 # Instagram photo carousel: checked daily, posts once every 3 days (CAROUSEL_EVERY_DAYS)
 5 19 * * * @PY@ @REPO@/ig_reels.py post-carousel --if-due >> @LOGS@/ig_reels.log 2>&1
-# Animated videos (free Wan 2.2 model on Hugging Face, needs HF_TOKEN): make 1 a day from a best play;
-# later runs only retry if the free GPU time was used up. Posted as a Reel at 16:15.
-15 2,8,14 * * * /usr/bin/flock -n /tmp/volley_anim.lock @PY@ @REPO@/animate.py make >> @LOGS@/animate.log 2>&1
-15 16 * * * @PY@ @REPO@/ig_reels.py post-animated >> @LOGS@/ig_reels.log 2>&1
 # YouTube Shorts: 10 a day (run `make yt-auth` first)
 15 8,11,14,17,20 * * * @PY@ @REPO@/yt_posts.py post-short >> @LOGS@/youtube.log 2>&1
 45 9,12,15,18,21 * * * @PY@ @REPO@/yt_posts.py post-short >> @LOGS@/youtube.log 2>&1
