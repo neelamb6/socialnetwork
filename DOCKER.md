@@ -14,7 +14,7 @@ The image holds only the code and tools. Your videos and your secrets stay on th
 | When | What |
 |---|---|
 | Every 30 min | Game day: new videos in `inputs/` get rallies and best plays cut, the full video goes to YouTube, then the video is deleted from `inputs/` |
-| Every day, 7:10-23:10 | Game-day Stories: the day's 3 best plays, at least 90 minutes apart |
+| Every hour, 7:10-23:10 | Game-day player Stories: one Story per player, all of their plays from that day joined (best player first; leftovers carry over up to 3 days) |
 | 2 h before each Reel, 6:00-19:30 | Reel Story: the best play of the Reel that is about to post (no smash, block, dive or dig = no Story) |
 | 10 a day, 8:00-21:30 | Instagram Reels (30 in 3 days) |
 | 10 a day, 8:15-21:45 | YouTube Shorts (30 in 3 days) |

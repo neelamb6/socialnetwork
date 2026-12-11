@@ -166,7 +166,7 @@ Never commit them.
 2. Every 30 minutes `daily.py process` picks up finished uploads (any video in `inputs/` is that day's game),
    cuts the rallies and best plays, uploads the full video to YouTube, and deletes the video from `inputs/`
    once all three are done. The index is `outputs/.daily/index.json`; `make day-status` shows it.
-3. Game-day Stories: the best play of the day's 3 best rallies, one every 90 minutes or more (`daily.py post-story`).
+3. Game-day Stories: one per player, all their plays from that game day in one Story (players from `play_groups.py`), one an hour (`daily.py post-story`). `DAY_STORY_MODE=best` brings back the old 3 best plays.
    Reel Stories are separate: 2 hours before each Reel, a Story of that Reel's best play (`ig_reels.py post-status`).
 4. Reels 10 a day, YouTube Shorts 10 a day, a photo carousel every 3 days (see `crontab.server`).
 

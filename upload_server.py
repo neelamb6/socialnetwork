@@ -107,7 +107,7 @@ ACTIONS = {
     "day-status":       ("Check", "Game day status", "each input video: rallies / plays / YouTube done, today's Stories", _sh("daily.py", "status"), None, False),
     "check":            ("Check", "Tools and config", "ffmpeg, cloudflared, detector, config files, folders", ["make", "-s", "-C", HERE, "check", f"OUTPUTS={OUT}", f"INPUTS={INPUTS}"], None, False),
     "preview-reel":     ("Preview (posts nothing)", "Next Reel", "builds the next Reel + cover + caption", _sh("ig_reels.py", "preview", "1"), "ig", False),
-    "preview-story":    ("Preview (posts nothing)", "Next game-day Story", "builds the next of today's best-play Stories", _sh("daily.py", "preview-story"), "ig", False),
+    "preview-story":    ("Preview (posts nothing)", "Next game-day Story", "builds the next player Story: one player's plays joined", _sh("daily.py", "preview-story"), "ig", False),
     "preview-status":   ("Preview (posts nothing)", "Next Reel Story", "Story of the next Reel that has no Story yet", _sh("ig_reels.py", "preview-status"), "ig", False),
     "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), "ig", False),
     "preview-short":    ("Preview (posts nothing)", "Next YouTube Short", "builds the vertical Short", _sh("yt_posts.py", "preview-short"), "yt", False),
@@ -117,7 +117,7 @@ ACTIONS = {
     "plays":            ("Process", "Cut best plays only", "smash / block / dive clips from new inputs", _sh("best_plays.py"), "detect", False),
     "post-reel":        ("Post now", "Post a Reel", "next rally in the queue (counts toward 10/day)", _sh("ig_reels.py", "post-next"), "ig", True),
     "post-status":      ("Post now", "Post a Reel Story", "best play of the next Reel that has no Story yet", _sh("ig_reels.py", "post-status"), "ig", True),
-    "post-story":       ("Post now", "Post a game-day Story", "next of today's 3 best plays (skips the 90 min wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
+    "post-story":       ("Post now", "Post a game-day Story", "next player: all their plays in one Story (skips the 1 h wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
     "post-animated":    ("Post now", "Post an animated Reel", "next AI video from animated/inprogress", _sh("ig_reels.py", "post-animated"), "ig", True),
     "post-carousel":    ("Post now", "Post the carousel", "dive/smash photo post now (ignores the every-3-days rule)", _sh("ig_reels.py", "post-carousel"), "ig", True),
     "post-short":       ("Post now", "Post a YouTube Short", "next rally as a Short (counts toward 10/day)", _sh("yt_posts.py", "post-short"), "yt", True),
@@ -229,7 +229,7 @@ def tail(path, n=150):
 # ---------------------------------------------------------------- schedule (Schedule tab)
 JOB_NAMES = [   # (text in the cron command, label, what it does)
     ("daily.py process", "Cut rallies + plays", "game day: new videos in inputs -> rally clips (Reels/Shorts) + best plays (Stories/carousel), full video to YouTube, then delete it"),
-    ("daily.py post-story", "Game-day Story", "the game day's 3 best plays, at least 90 min apart"),
+    ("daily.py post-story", "Game-day Story", "one per player of the game day, all their plays joined, one an hour"),
     ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
     ("check-token", "Instagram token check", "renews the token if it can, warns 10 days before it expires"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally in the queue"),
@@ -364,15 +364,14 @@ def progress():
     try:
         idx = json.load(open(os.path.join(OUT, ".daily", "index.json")))
         today = dt.date.today().isoformat()
-        posted = sum(len(dd.get("posted", [])) for day, dd in idx.get("days", {}).items() if day == today)
-        best = sum(len([r for r in dd.get("ranked", []) if r.get("play")][:3]) for day, dd in idx.get("days", {}).items()
-                   if day == today)
-        out.append({"name": "Game-day Stories today", "value": f"{posted} / {best or 3}",
-                    "note": "best plays of today's games" if best else "no game today yet"})
+        posted = sum(1 for dd in idx.get("days", {}).values() for at in (dd.get("story_at") or {}).values()
+                     if at[:10] == today)
+        out.append({"name": "Player Stories today", "value": str(posted),
+                    "note": "game day: one Story per player with all their plays, one an hour"})
         waiting = [f for f, v in idx.get("videos", {}).items() if not v.get("deleted")]
         out.append({"name": "Game videos", "value": str(len(waiting)), "note": "in inputs, not finished yet"})
     except Exception:
-        out.append({"name": "Game-day Stories today", "value": "0", "note": "no game day yet"})
+        out.append({"name": "Player Stories today", "value": "0", "note": "no game day yet"})
     try:
         import yt_posts as yt
         ycfg = yt.load_cfg(); yd = yt.dirs(ycfg); h = yt.history(yd)

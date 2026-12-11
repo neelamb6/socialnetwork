@@ -8,7 +8,7 @@ K=/app/artifacts/volleyball/outputs/.locks
 # Game day: every 30 min look at inputs/ -> cut rallies + best plays, upload the full video
 # to YouTube, delete it from inputs/ once all three are done
 */30 * * * * flock -n $K/detect.lock python3 $SN/daily.py process >> $L/daily_cron.log 2>&1
-# Game-day Stories every day: the game day's 3 best plays, at least 90 min apart
+# Game-day Stories every hour: one per player of the game day, all their plays in one Story
 10 7-23 * * * python3 $SN/daily.py post-story >> $L/daily_cron.log 2>&1
 # Reel Stories: 2 h before each Reel, a Story of that Reel's best play (no play = no Story)
 0 6,9,12,15,18 * * * flock -n $K/ig.lock python3 $SN/ig_reels.py post-status >> $L/ig_reels.log 2>&1

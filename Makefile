@@ -35,7 +35,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
         ig-carousel-preview ig-carousel ig-animated anim anim-status ig-token ig-token-check ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
-        cron-show cron-install cron-remove update day day-story day-status upload-server \
+        cron-show cron-install cron-remove update day day-story day-story-preview day-story-scheduled day-status upload-server \
         docker-build docker-up docker-down docker-restart docker-logs docker-ps docker-check
 
 help: ## list all commands
@@ -153,7 +153,11 @@ ig-resume: ## clear the pause after fixing a token/blocked error
 ##@ Game day (daily.py)
 day: ## run the game-day steps now: rallies, plays, YouTube video, delete finished inputs
 	$(PY) $(REPO)/daily.py process
-day-story: ## post the next of today's 3 best plays as a Story
+day-story: ## post the next game-day player Story (all of one player's plays)
+	$(PY) $(REPO)/daily.py post-story --now
+day-story-preview: ## build the next player Story without posting
+	$(PY) $(REPO)/daily.py preview-story
+day-story-scheduled: ## (cron) next player Story if an hour has passed
 	$(PY) $(REPO)/daily.py post-story
 day-status: ## each input video: rallies / plays / YouTube done?  today's Stories
 	$(PY) $(REPO)/daily.py status
