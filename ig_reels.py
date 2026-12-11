@@ -1608,6 +1608,9 @@ def cmd_set_token(cfg, d, tok):
         try:                                       # a Page token made from a long-lived user token never expires
             pages = _http_json(f"{host}/{ver}/me/accounts",
                                {"fields": "name,access_token,instagram_business_account", "access_token": tok})
+            seen = [f"{pg.get('name')} -> Instagram {(pg.get('instagram_business_account') or {}).get('id', 'not linked')}"
+                    for pg in pages.get("data", [])]
+            print("   Pages this token can see: " + ("; ".join(seen) or "none (tick your Page when approving)"))
             for pg in pages.get("data", []):
                 if (pg.get("instagram_business_account") or {}).get("id") == cfg["IG_USER_ID"] and pg.get("access_token"):
                     pt = pg["access_token"]
