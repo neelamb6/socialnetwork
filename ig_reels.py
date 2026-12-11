@@ -90,7 +90,8 @@ DEFAULTS = {
     "STORY_BEFORE_REEL": "0",   # 1 = post-next also posts the Story first (else use post-status)
     "STORY_SECONDS": "6",      # length of each highlight Story
     "STORY_MAX": "1",          # Stories per rally: only its best real play (0 plays = no Story)
-    "REEL_NEED_PLAY": "1",     # 1 = only post rallies with a real smash/block/dive/dig as Reels
+    "REEL_NEED_PLAY": "0",     # 0 = every rally is a Reel; 1 = only rallies with a real smash/block/dive/dig
+                               # (Reel Stories always need a real play)
     "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
     "PLAY_REPLAY": "1",         # best-play Stories end with a slow-motion replay
     "VIDEO_MODE": "original",
@@ -261,7 +262,7 @@ def queue(cfg, d):
         if cfg["CLIP_PATTERN"] in n or (is_reel and cfg["INCLUDE_HIGHLIGHT_REELS"] == "1"):
             files.append(os.path.join(d["inprogress"], n))
     files.sort(key=lambda p: (os.path.getmtime(p), p))
-    sk = skipped(d) if cfg.get("REEL_NEED_PLAY", "1") == "1" else {}
+    sk = skipped(d) if cfg.get("REEL_NEED_PLAY", "0") == "1" else {}
     return [f for f in files if os.path.basename(f) not in sk]
 
 
@@ -1382,13 +1383,15 @@ def _publish_via_tunnel_once(cfg, meta):
 
 # ---------------------------------------------------------------- commands
 def next_reel(cfg, d, q=None, need_story=False):
-    """The rally the next post-next will use (skips rallies with no real play), as (clip, meta).
+    """The rally the next post-next will use, as (clip, meta). Every rally is a Reel unless REEL_NEED_PLAY=1.
     need_story: the first upcoming Reel whose Story is not up yet. Reel Stories post 2 h ahead and
     Reels every 90 min, so this is usually the Reel after the next one; same order as post-next."""
     for clip in (queue(cfg, d) if q is None else q)[:10 if need_story else 6]:
         meta = build(cfg, d, clip)
-        if cfg.get("REEL_NEED_PLAY", "1") == "1" and meta.get("mode") == "original" and not meta.get("plays") \
-                and meta.get("plays") is not None:
+        no_play = meta.get("mode") == "original" and meta.get("plays") is not None and not meta.get("plays")
+        if need_story and no_play:
+            continue                    # this Reel posts without a Story; the Story goes to the next real play
+        if cfg.get("REEL_NEED_PLAY", "0") == "1" and no_play:
             mark_skipped(d, clip, "no real play")
             log(d, f"Skipped {os.path.basename(clip)}: no smash, block, dive or saved dig "
                    "(stays in inprogress for YouTube)")
@@ -1439,7 +1442,7 @@ def cmd_post_next(cfg, d):
             log(d, "Queue empty: no rally clips in inprogress."); return
         clip, meta = next_reel(cfg, d, q)
         if meta is None:
-            log(d, "No rally with a real play this time; nothing posted."); return
+            log(d, "No rally to post this time; nothing posted."); return
         log(d, f"Posting {os.path.basename(clip)}"
                + (f"  ({meta['plays'][0]['kind']} cover)" if meta.get("plays") else ""))
         if cfg["STORY_BEFORE_REEL"] == "1" and not meta.get("story_ids"):
