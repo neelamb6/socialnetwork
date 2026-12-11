@@ -1565,6 +1565,11 @@ def cmd_set_token(cfg, d, tok):
     host, ver = cfg["GRAPH_HOST"], cfg["GRAPH_VERSION"]
     aid, sec = cfg.get("IG_APP_ID", ""), cfg.get("IG_APP_SECRET", "")
     kind, exp = "as given", 0
+    if _ig_login(cfg) and tok.startswith("EAA"):
+        sys.exit("This is a Facebook token (starts with EAA), but ig_config.env uses Instagram Login\n"
+                 "(GRAPH_HOST=https://graph.instagram.com), which needs a token starting with IGAA.\n"
+                 "Get one: developers.facebook.com/apps > your app > Instagram > API setup with Instagram login >\n"
+                 "Generate access tokens (next to your account). It is renewed automatically every day.")
     if _ig_login(cfg):
         if sec:
             try:
