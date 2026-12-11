@@ -1384,9 +1384,9 @@ def _publish_via_tunnel_once(cfg, meta):
 
 # ---------------------------------------------------------------- commands
 def next_reel(cfg, d, q=None, need_story=False, move=True):
-    """The rally the next post-next will use, as (clip, meta). Every rally is a Reel unless REEL_NEED_PLAY=1.
-    need_story: the first upcoming Reel whose Story is not up yet. Reel Stories post 2 h ahead and
-    Reels every 90 min, so this is usually the Reel after the next one; same order as post-next."""
+    """The rally the next post-next will use, as (clip, meta). Reels always go in queue order.
+    need_story: the first upcoming Reel whose Story is not decided yet (posted, or none because it
+    has no real play). Stories post 2 h before their Reel, so each Story matches the Reel 2 h later."""
     picked = 0
     for clip in (queue(cfg, d) if q is None else q)[:40]:
         if too_short(cfg, clip):
@@ -1401,15 +1401,14 @@ def next_reel(cfg, d, q=None, need_story=False, move=True):
             break
         meta = build(cfg, d, clip)
         no_play = meta.get("mode") == "original" and meta.get("plays") is not None and not meta.get("plays")
-        if need_story and no_play:
-            continue                    # this Reel posts without a Story; the Story goes to the next real play
         if cfg.get("REEL_NEED_PLAY", "0") == "1" and no_play:
             mark_skipped(d, clip, "no real play")
             log(d, f"Skipped {os.path.basename(clip)}: no smash, block, dive or saved dig "
                    "(stays in inprogress for YouTube)")
             continue
-        if need_story and meta.get("story_ids"):
+        if need_story and (meta.get("story_ids") or meta.get("story_none")):
             continue
+        meta["_line"] = picked
         return clip, meta
     return None, None
 
@@ -1425,12 +1424,13 @@ def too_short(cfg, clip):
 
 
 def pending_reel_stories(cfg, d):
-    """Queued rallies whose Story is up but whose Reel is not posted yet."""
+    """Queued rallies whose Story is decided (posted, or none) but whose Reel is not posted yet."""
     n = 0
     for clip in queue(cfg, d)[:10]:
         mp = os.path.join(d["work"], os.path.splitext(os.path.basename(clip))[0], "meta.json")
         try:
-            n += bool(json.load(open(mp)).get("story_ids"))
+            m = json.load(open(mp))
+            n += bool(m.get("story_ids") or m.get("story_none"))
         except Exception:
             pass
     return n
@@ -1463,6 +1463,8 @@ def cmd_post_next(cfg, d):
         if not q:
             log(d, "Queue empty: no rally clips in inprogress."); return
         clip, meta = next_reel(cfg, d, q)
+        if meta is not None:
+            meta.pop("_line", None)
         if meta is None:
             log(d, "No rally to post this time; nothing posted."); return
         log(d, f"Posting {os.path.basename(clip)}"
@@ -1521,13 +1523,19 @@ def cmd_preview(cfg, d, n):
 def cmd_status(cfg, d):
     q = queue(cfg, d)
     print(f"Queue: {len(q)} clip(s) in {d['inprogress']}")
-    for p in q[:10]:
-        print("   ", os.path.basename(p))
+    print("Next Reels, in posting order (Story: up / none = no real play / - = not yet):")
+    for p in [c for c in q[:20] if not too_short(cfg, c)][:10]:
+        mp = os.path.join(d["work"], os.path.splitext(os.path.basename(p))[0], "meta.json")
+        try:
+            m = json.load(open(mp))
+        except Exception:
+            m = {}
+        st = "up" if m.get("story_ids") else "none" if m.get("story_none") else "-"
+        print(f"    {os.path.basename(p):40s} Story: {st}")
     print(f"Posted today: {posted_today(d)} / {cfg['POSTS_PER_DAY']}")
     sk = skipped(d)
-    if sk:
+    if sk and cfg.get("REEL_NEED_PLAY", "0") == "1":
         print(f"Skipped (no real play): {len(sk)}  - list in {os.path.join(d['work'], 'skipped.json')}")
-    print(f"Post times: {cfg['POST_TIMES']}")
     print(f"Cover art: {'Gemini AI' if cfg['GEMINI_API_KEY'] else 'local styles (no AI service)'};  "
           f"Instagram: {'set' if cfg['IG_ACCESS_TOKEN'] and cfg['IG_USER_ID'] else 'MISSING'}")
 
@@ -2224,9 +2232,12 @@ def cmd_preview_status(cfg, d):
     clip, meta = next_reel(cfg, d, need_story="--again" not in sys.argv, move=False)
     if meta is None:
         log(d, "No upcoming Reel without its Story yet; no Story."); return
+    line = meta.pop("_line", 1)
     plays = story_moments(cfg, d, clip, meta)
     if not plays:
-        log(d, f"{os.path.basename(clip)}: no smash, block, dive or saved dig; no Story."); return
+        log(d, f"Reel #{line} in line, {os.path.basename(clip)}: no smash, block, dive or saved dig; "
+               "it will post without a Story."); return
+    log(d, f"Next Reel Story is for Reel #{line} in line: {os.path.basename(clip)}")
     for i, p in enumerate(plays):
         out = build_rally_story(cfg, d, clip, meta, p, i)
         log(d, f"Story for {os.path.basename(clip)}: {p['kind']} at {p['t']:.1f}s -> {out}")
@@ -2247,9 +2258,16 @@ def cmd_post_status(cfg, d):
     if meta is None:
         log(d, "No upcoming Reel without its Story yet; no Story."); return
     again = "--again" in sys.argv
+    name, line = os.path.basename(clip), meta.pop("_line", 1)
     peaks = story_moments(cfg, d, clip, meta)
     if not peaks:
-        log(d, f"{os.path.basename(clip)}: no smash, block, dive or saved dig; no Story posted."); return
+        if not again:
+            meta["story_none"] = True
+            json.dump(meta, open(os.path.join(os.path.dirname(meta["reel"]), "meta.json"), "w"), indent=2)
+        log(d, f"Reel #{line} in line, {name}: no smash, block, dive or saved dig, so no Story. "
+               "Its Reel still posts."); return
+    log(d, f"Reel Story for Reel #{line} in line: {name} ({peaks[0]['kind']}); "
+           + ("it is the next Reel" if line == 1 else f"{line - 1} Reel(s) post before it"))
     if not again and len(meta.get("story_ids") or {}) >= len(peaks):
         log(d, f"Stories for {os.path.basename(clip)} already posted. "
                "Run post-next for the Reel, or add --again to post them again."); return
