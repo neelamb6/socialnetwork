@@ -129,3 +129,18 @@ by hand (`./dock make anim`, check the clip, then `./dock make ig-animated`).
 A free account has about 5 GPU minutes a day, which is about one clip. When it runs out, the run stops;
 try again later. Each play is animated only once. Your own videos also work:
 drop any `.mp4` (and a `.txt` caption) into `outputs/animated/inprogress`.
+
+## Instagram token expired?
+
+Posting pauses with "the Instagram token expired". Get a new token from Meta (Graph API Explorer, or your
+app's Instagram API setup page), then:
+
+```bash
+./dock make ig-token          # paste the token when asked
+```
+
+It is turned into the longest-lasting token Meta allows and saved in `ig_config.env`. Posting resumes
+by itself. With `IG_APP_ID` and `IG_APP_SECRET` in `ig_config.env` (Meta app > App settings > Basic), a
+short token becomes a 60-day one, and with Facebook Login it becomes a Page token that does not expire.
+Every morning at 6:45 `check-token` renews Instagram Login tokens and warns 10 days before expiry
+(Schedule tab, ig_reels.log).

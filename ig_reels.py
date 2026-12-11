@@ -26,6 +26,8 @@ Commands
   python3 ig_reels.py post-carousel     post it (clips stay in inprogress for their Reels)
   python3 ig_reels.py post-next      post the next clip as a Reel (respects daily limit), then move to posted
   python3 ig_reels.py status         show queue, today's count, settings
+  python3 ig_reels.py set-token TOK  save a new access token (made long-lived / Page token), resume posting
+  python3 ig_reels.py check-token    renew it if possible, warn 10 days before it expires (daily)
   python3 ig_reels.py install-schedule / remove-schedule
                                      macOS launchd timer that runs post-next at POST_TIMES
 
@@ -1137,7 +1139,10 @@ def on_fail(d, err):
                f"{time.strftime('%H:%M', time.localtime(until))}.")
     elif "OAuthException" in str(err) or "blocked" in str(err).lower():
         open(os.path.join(d["work"], ".paused"), "w").write(str(err))
-        log(d, "   Posting PAUSED (Meta blocked/denied access). Fix it, then run: make ig-resume")
+        if '"code":190' in str(err).replace(" ", "") or "expired" in str(err).lower():
+            log(d, "   Posting PAUSED: the Instagram token expired. Get a new one, then: ./dock make ig-token")
+        else:
+            log(d, "   Posting PAUSED (Meta blocked/denied access). Fix it, then run: make ig-resume")
 
 
 def is_paused(d):
@@ -1146,7 +1151,11 @@ def is_paused(d):
     if os.path.exists(pp) and _rate_limited(open(pp).read()):
         os.remove(pp)                             # old versions paused on rate limits: undo that
     if os.path.exists(pp):
-        log(d, "Posting is paused after a Meta access error; see logs/instagram.log. Resume: make ig-resume")
+        why = open(pp).read()
+        if '"code":190' in why.replace(" ", "") or "expired" in why.lower():
+            log(d, "Posting is paused: the Instagram token expired. New token: ./dock make ig-token")
+        else:
+            log(d, "Posting is paused after a Meta access error; see logs/instagram.log. Resume: make ig-resume")
         return True
     if os.path.exists(bp):
         try:
@@ -1496,6 +1505,150 @@ def cmd_status(cfg, d):
     print(f"Post times: {cfg['POST_TIMES']}")
     print(f"Cover art: {'Gemini AI' if cfg['GEMINI_API_KEY'] else 'local styles (no AI service)'};  "
           f"Instagram: {'set' if cfg['IG_ACCESS_TOKEN'] and cfg['IG_USER_ID'] else 'MISSING'}")
+
+
+# ---------------------------------------------------------------- access token (set / check / renew)
+def _cfg_set(updates):
+    """Write KEY=value lines into ig_config.env (keeps other lines and the file's permissions)."""
+    lines = open(CONFIG_FILE).read().splitlines() if os.path.exists(CONFIG_FILE) else []
+    left = dict(updates)
+    for i, l in enumerate(lines):
+        k = l.split("=", 1)[0].strip()
+        if "=" in l and not l.lstrip().startswith("#") and k in left:
+            lines[i] = f"{k}={left.pop(k)}"
+    lines += [f"{k}={v}" for k, v in left.items()]
+    mode = os.stat(CONFIG_FILE).st_mode & 0o777 if os.path.exists(CONFIG_FILE) else 0o600
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, mode)
+    try:
+        os.replace(tmp, CONFIG_FILE)
+    except OSError:                                # file bind-mounted on its own: write in place
+        with open(CONFIG_FILE, "w") as f:
+            f.write(open(tmp).read())
+        os.remove(tmp)
+
+
+def _http_json(url, params):
+    try:
+        with urllib.request.urlopen(url + "?" + urllib.parse.urlencode(params), context=SSL_CTX, timeout=60) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"{e.code}: {e.read().decode(errors='ignore')[:400]}")
+
+
+def _ig_login(cfg):
+    return "graph.instagram.com" in cfg["GRAPH_HOST"]
+
+
+def _token_expiry(cfg, tok):
+    """(expires_at epoch or 0 = never, kind) for a token, asked from Meta."""
+    if _ig_login(cfg):
+        return 0, "instagram"            # Instagram Login tokens: tracked by IG_TOKEN_EXPIRES
+    app = f"{cfg.get('IG_APP_ID', '')}|{cfg.get('IG_APP_SECRET', '')}" if cfg.get("IG_APP_SECRET") else tok
+    r = _http_json(f"{cfg['GRAPH_HOST']}/{cfg['GRAPH_VERSION']}/debug_token",
+                   {"input_token": tok, "access_token": app}).get("data", {})
+    if not r.get("is_valid", True):
+        raise RuntimeError((r.get("error") or {}).get("message", "token is not valid"))
+    return int(r.get("expires_at") or 0), r.get("type", "").lower()
+
+
+def _check_account(cfg, tok):
+    r = _http_json(f"{cfg['GRAPH_HOST']}/{cfg['GRAPH_VERSION']}/{cfg['IG_USER_ID']}", {"fields": "username", "access_token": tok})
+    return r.get("username", "?")
+
+
+def cmd_set_token(cfg, d, tok):
+    """New token from Meta -> the longest-lasting token possible -> ig_config.env, posting resumed."""
+    tok = tok.strip()
+    host, ver = cfg["GRAPH_HOST"], cfg["GRAPH_VERSION"]
+    aid, sec = cfg.get("IG_APP_ID", ""), cfg.get("IG_APP_SECRET", "")
+    kind, exp = "as given", 0
+    if _ig_login(cfg):
+        if sec:
+            try:
+                r = _http_json("https://graph.instagram.com/access_token",
+                               {"grant_type": "ig_exchange_token", "client_secret": sec, "access_token": tok})
+                tok, kind = r["access_token"], "long-lived (60 days)"
+                exp = int(time.time()) + int(r.get("expires_in", 5184000))
+            except Exception as e:
+                print(f"   (exchange skipped: {str(e)[:160]}; it may already be long-lived)")
+        if not exp:
+            exp = int(time.time()) + 5184000 if len(tok) > 150 else 0
+    else:
+        if aid and sec:
+            try:
+                r = _http_json(f"{host}/{ver}/oauth/access_token",
+                               {"grant_type": "fb_exchange_token", "client_id": aid, "client_secret": sec,
+                                "fb_exchange_token": tok})
+                tok, kind = r["access_token"], "long-lived user token (about 60 days)"
+            except Exception as e:
+                print(f"   (exchange skipped: {str(e)[:160]})")
+        else:
+            print("   Tip: add IG_APP_ID and IG_APP_SECRET (Meta app > App settings > Basic) so short tokens\n"
+                  "   are turned into long ones automatically.")
+        try:                                       # a Page token made from a long-lived user token never expires
+            pages = _http_json(f"{host}/{ver}/me/accounts",
+                               {"fields": "name,access_token,instagram_business_account", "access_token": tok})
+            for pg in pages.get("data", []):
+                if (pg.get("instagram_business_account") or {}).get("id") == cfg["IG_USER_ID"] and pg.get("access_token"):
+                    pt = pg["access_token"]
+                    pexp, _ = _token_expiry(cfg, pt)
+                    if pexp == 0 or pexp > time.time() + 86400 * 50:
+                        tok, kind = pt, f"Page token for {pg.get('name', 'your Page')} (does not expire)"
+                    break
+        except Exception as e:
+            print(f"   (no Page token: {str(e)[:160]})")
+        try:
+            exp, _ = _token_expiry(cfg, tok)
+        except Exception as e:
+            sys.exit(f"Meta says this token does not work: {e}")
+    try:
+        user = _check_account(cfg, tok)
+    except Exception as e:
+        sys.exit(f"This token can't reach Instagram account {cfg['IG_USER_ID']}: {e}")
+    _cfg_set({"IG_ACCESS_TOKEN": tok,
+              "IG_TOKEN_EXPIRES": dt.datetime.fromtimestamp(exp).isoformat(timespec="minutes") if exp else "never"})
+    for f in (".paused", ".backoff"):
+        p = os.path.join(d["work"], f)
+        os.path.exists(p) and os.remove(p)
+    when = dt.datetime.fromtimestamp(exp).strftime("%a %b %-d %Y") if exp else "never"
+    log(d, f"New Instagram token saved for @{user}: {kind}, expires {when}. Posting resumed.")
+
+
+def cmd_check_token(cfg, d, renew=True):
+    """Daily: renew Instagram Login tokens; warn 10 days before a Facebook token runs out."""
+    tok = cfg["IG_ACCESS_TOKEN"]
+    if not tok:
+        log(d, "Token: IG_ACCESS_TOKEN is not set"); return
+    exp = 0
+    try:
+        if _ig_login(cfg):
+            e = cfg.get("IG_TOKEN_EXPIRES", "")
+            exp = int(dt.datetime.fromisoformat(e).timestamp()) if e and e != "never" else 0
+            if renew:
+                r = _http_json("https://graph.instagram.com/refresh_access_token",
+                               {"grant_type": "ig_refresh_token", "access_token": tok})
+                exp = int(time.time()) + int(r.get("expires_in", 5184000))
+                _cfg_set({"IG_ACCESS_TOKEN": r["access_token"],
+                          "IG_TOKEN_EXPIRES": dt.datetime.fromtimestamp(exp).isoformat(timespec="minutes")})
+                log(d, f"Token renewed: good until {dt.datetime.fromtimestamp(exp):%a %b %-d}")
+                return
+        else:
+            exp, _ = _token_expiry(cfg, tok)
+            _cfg_set({"IG_TOKEN_EXPIRES": dt.datetime.fromtimestamp(exp).isoformat(timespec="minutes") if exp else "never"})
+    except Exception as e:
+        log(d, f"Token PROBLEM: {str(e)[:300]}\n   Get a new token, then: ./dock make ig-token  (or phone page > Controls)")
+        return
+    if not exp:
+        log(d, "Token OK (does not expire)"); return
+    days = (exp - time.time()) / 86400
+    if days < 10:
+        log(d, f"Token WARNING: expires in {days:.1f} days ({dt.datetime.fromtimestamp(exp):%a %b %-d %H:%M}). "
+               "Get a new one and run: ./dock make ig-token")
+    else:
+        log(d, f"Token OK: expires {dt.datetime.fromtimestamp(exp):%a %b %-d} ({days:.0f} days)")
 
 
 PLIST = os.path.expanduser("~/Library/LaunchAgents/com.volley.igreels.plist")
@@ -2187,6 +2340,12 @@ def main():
         cmd_post_play(cfg, d, int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 1)
     elif cmd == "preview-play":
         cmd_preview_play(cfg, d)
+    elif cmd == "set-token":
+        if len(sys.argv) < 3 or not sys.argv[2].strip():
+            sys.exit("usage: ig_reels.py set-token <new token>")
+        cmd_set_token(cfg, d, sys.stdin.readline() if sys.argv[2] == "-" else sys.argv[2])
+    elif cmd == "check-token":
+        cmd_check_token(cfg, d)
     elif cmd == "post-animated":
         cmd_post_animated(cfg, d)
     elif cmd == "preview-carousel":

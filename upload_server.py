@@ -101,6 +101,7 @@ def _sh(*a):
 # id: (group, label, what it does, command, lock or None, posts something?)
 ACTIONS = {
     "anim-status":      ("Check", "Animated videos", "token, plays to use, made today, waiting to post", _sh("animate.py", "status"), None, False),
+    "token-check":      ("Check", "Instagram token", "is it valid, when does it expire (renews it if it can)", _sh("ig_reels.py", "check-token"), None, False),
     "ig-status":        ("Check", "Instagram status", "queue, posts today, token check", _sh("ig_reels.py", "status"), None, False),
     "yt-status":        ("Check", "YouTube status", "Shorts/videos waiting, uploads today, sign-in", _sh("yt_posts.py", "status"), None, False),
     "day-status":       ("Check", "Game day status", "each input video: rallies / plays / YouTube done, today's Stories", _sh("daily.py", "status"), None, False),
@@ -230,6 +231,7 @@ JOB_NAMES = [   # (text in the cron command, label, what it does)
     ("daily.py process", "Cut rallies + plays", "game day: new videos in inputs -> rally clips (Reels/Shorts) + best plays (Stories/carousel), full video to YouTube, then delete it"),
     ("daily.py post-story", "Game-day Story", "the game day's 3 best plays, at least 90 min apart"),
     ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
+    ("check-token", "Instagram token check", "renews the token if it can, warns 10 days before it expires"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally with a real play"),
     ("animate.py make", "Make animated video", "free AI model animates a best play (1 a day; later runs retry if the free time ran out)"),
     ("post-animated", "Animated Reel", "next AI video from animated/inprogress"),
@@ -342,6 +344,14 @@ def progress():
                         "note": f"last {last[:10]}"})
         else:
             out.append({"name": "Carousel", "value": "due today", "note": "none posted yet"})
+        e = cfg.get("IG_TOKEN_EXPIRES", "")
+        if e and e != "never":
+            left = (dt.datetime.fromisoformat(e) - dt.datetime.now()).total_seconds() / 86400
+            out.append({"name": "Instagram token", "value": "EXPIRED" if left <= 0 else f"{left:.0f} days left",
+                        "note": f"expires {dt.datetime.fromisoformat(e):%a %b %-d}; new one: ./dock make ig-token",
+                        "warn": left < 10})
+        elif e == "never":
+            out.append({"name": "Instagram token", "value": "OK", "note": "Page token, does not expire"})
         ad = os.path.join(OUT, "animated", "inprogress")
         nw = len([f for f in os.listdir(ad) if f.lower().endswith(VIDEO_EXT)]) if os.path.isdir(ad) else 0
         out.append({"name": "Animated videos", "value": str(nw), "note": "waiting to post (by hand: Controls > Post an animated Reel)"})

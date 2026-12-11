@@ -8,6 +8,8 @@ PATH=/usr/local/bin:/usr/bin:/bin:/home/samba/.local/bin
 # Reel Stories: 2 h before each Reel, a Story of that Reel's best play (no play = no Story)
 0 6,9,12,15,18 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_reels.log 2>&1
 30 7,10,13,16,19 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_reels.log 2>&1
+# Instagram token: renew it (Instagram Login) or warn 10 days before it runs out
+45 6 * * * @PY@ @REPO@/ig_reels.py check-token >> @LOGS@/ig_reels.log 2>&1
 # Instagram Reels: 10 a day (only rallies with a real play)
 0 8,11,14,17,20 * * * @PY@ @REPO@/ig_reels.py post-next >> @LOGS@/ig_reels.log 2>&1
 30 9,12,15,18,21 * * * @PY@ @REPO@/ig_reels.py post-next >> @LOGS@/ig_reels.log 2>&1
