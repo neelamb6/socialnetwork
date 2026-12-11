@@ -1546,12 +1546,18 @@ def _token_expiry(cfg, tok):
     """(expires_at epoch or 0 = never, kind) for a token, asked from Meta."""
     if _ig_login(cfg):
         return 0, "instagram"            # Instagram Login tokens: tracked by IG_TOKEN_EXPIRES
-    app = f"{cfg.get('IG_APP_ID', '')}|{cfg.get('IG_APP_SECRET', '')}" if cfg.get("IG_APP_SECRET") else tok
+    aid, sec = _fb_app(cfg)
+    app = f"{aid}|{sec}" if aid and sec else tok
     r = _http_json(f"{cfg['GRAPH_HOST']}/{cfg['GRAPH_VERSION']}/debug_token",
                    {"input_token": tok, "access_token": app}).get("data", {})
     if not r.get("is_valid", True):
         raise RuntimeError((r.get("error") or {}).get("message", "token is not valid"))
     return int(r.get("expires_at") or 0), r.get("type", "").lower()
+
+
+def _fb_app(cfg):
+    """Meta app id/secret for Facebook Login (App settings > Basic). FB_* wins: IG_APP_* may be the Instagram app's."""
+    return (cfg.get("FB_APP_ID") or cfg.get("IG_APP_ID", ""), cfg.get("FB_APP_SECRET") or cfg.get("IG_APP_SECRET", ""))
 
 
 def _check_account(cfg, tok):
@@ -1565,11 +1571,15 @@ def cmd_set_token(cfg, d, tok):
     host, ver = cfg["GRAPH_HOST"], cfg["GRAPH_VERSION"]
     aid, sec = cfg.get("IG_APP_ID", ""), cfg.get("IG_APP_SECRET", "")
     kind, exp = "as given", 0
-    if _ig_login(cfg) and tok.startswith("EAA"):
-        sys.exit("This is a Facebook token (starts with EAA), but ig_config.env uses Instagram Login\n"
-                 "(GRAPH_HOST=https://graph.instagram.com), which needs a token starting with IGAA.\n"
-                 "Get one: developers.facebook.com/apps > your app > Instagram > API setup with Instagram login >\n"
-                 "Generate access tokens (next to your account). It is renewed automatically every day.")
+    switch = {}
+    if _ig_login(cfg) and tok.startswith("EAA"):        # Facebook token -> use Facebook Login from now on
+        switch = {"GRAPH_HOST": "https://graph.facebook.com"}
+        print("   Facebook token (EAA...): switching to Facebook Login (GRAPH_HOST=https://graph.facebook.com).")
+    elif not _ig_login(cfg) and tok.startswith("IG"):   # Instagram token -> use Instagram Login
+        switch = {"GRAPH_HOST": "https://graph.instagram.com"}
+        print("   Instagram token (IG...): switching to Instagram Login (GRAPH_HOST=https://graph.instagram.com).")
+    cfg.update(switch)
+    host = cfg["GRAPH_HOST"]
     if _ig_login(cfg):
         if sec:
             try:
@@ -1582,6 +1592,7 @@ def cmd_set_token(cfg, d, tok):
         if not exp:
             exp = int(time.time()) + 5184000 if len(tok) > 150 else 0
     else:
+        aid, sec = _fb_app(cfg)
         if aid and sec:
             try:
                 r = _http_json(f"{host}/{ver}/oauth/access_token",
@@ -1589,10 +1600,11 @@ def cmd_set_token(cfg, d, tok):
                                 "fb_exchange_token": tok})
                 tok, kind = r["access_token"], "long-lived user token (about 60 days)"
             except Exception as e:
-                print(f"   (exchange skipped: {str(e)[:160]})")
+                print(f"   (exchange skipped: {str(e)[:160]})\n"
+                      "   Check FB_APP_ID / FB_APP_SECRET (Meta app > App settings > Basic).")
         else:
-            print("   Tip: add IG_APP_ID and IG_APP_SECRET (Meta app > App settings > Basic) so short tokens\n"
-                  "   are turned into long ones automatically.")
+            print("   Tip: add FB_APP_ID and FB_APP_SECRET (Meta app > App settings > Basic) so short tokens\n"
+                  "   are turned into ones that don't expire.")
         try:                                       # a Page token made from a long-lived user token never expires
             pages = _http_json(f"{host}/{ver}/me/accounts",
                                {"fields": "name,access_token,instagram_business_account", "access_token": tok})
@@ -1613,8 +1625,8 @@ def cmd_set_token(cfg, d, tok):
         user = _check_account(cfg, tok)
     except Exception as e:
         sys.exit(f"This token can't reach Instagram account {cfg['IG_USER_ID']}: {e}")
-    _cfg_set({"IG_ACCESS_TOKEN": tok,
-              "IG_TOKEN_EXPIRES": dt.datetime.fromtimestamp(exp).isoformat(timespec="minutes") if exp else "never"})
+    _cfg_set(dict(switch, IG_ACCESS_TOKEN=tok,
+                  IG_TOKEN_EXPIRES=dt.datetime.fromtimestamp(exp).isoformat(timespec="minutes") if exp else "never"))
     for f in (".paused", ".backoff"):
         p = os.path.join(d["work"], f)
         os.path.exists(p) and os.remove(p)
@@ -2087,8 +2099,6 @@ def cmd_post_carousel(cfg, d):
         log(d, "Need at least 2 new clips in inprogress for a photo post."); return
     log(d, f"Posting photo carousel ({len(meta['photos'])} photos)")
     try:
-        if "graph.instagram.com" not in cfg["GRAPH_HOST"]:
-            raise RuntimeError("photo posts need the temporary link (GRAPH_HOST=https://graph.instagram.com)")
         tun = _Tunnel(wd)
         try:
             kids = []

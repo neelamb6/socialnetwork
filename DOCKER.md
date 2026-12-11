@@ -140,7 +140,7 @@ app's Instagram API setup page), then:
 ```
 
 It is turned into the longest-lasting token Meta allows and saved in `ig_config.env`. Posting resumes
-by itself. With `IG_APP_ID` and `IG_APP_SECRET` in `ig_config.env` (Meta app > App settings > Basic), a
+by itself. With `FB_APP_ID` and `FB_APP_SECRET` in `ig_config.env` (Meta app > App settings > Basic), a
 short token becomes a 60-day one, and with Facebook Login it becomes a Page token that does not expire.
 Every morning at 6:45 `check-token` renews Instagram Login tokens and warns 10 days before expiry
 (Schedule tab, ig_reels.log).
