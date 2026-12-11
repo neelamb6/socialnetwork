@@ -20,7 +20,7 @@ LOCK_SKIP  := $(if $(FLOCK),$(FLOCK) -n $(LOCKDIR)/$(if $(filter /tmp,$(LOCKDIR)
 CONF       ?= $(or $(CONFIG_DIR),$(REPO))
 IG         := $(PY) $(REPO)/ig_reels.py
 YT         := $(PY) $(REPO)/yt_posts.py
-MIN_RALLY  ?= 10
+MIN_RALLY  ?= 15
 N          ?= 2
 VIDEO      ?=
 
@@ -74,7 +74,7 @@ logs: ## follow all logs live (Ctrl-C to stop)
 	@mkdir -p $(LOGS); touch $(LOGS)/{ig_reels,ig_status,detector,youtube}.log; tail -n 20 -F $(LOGS)/*.log
 
 ##@ Rally detector  (inputs -> outputs/inprogress)
-detect: ## cut rallies from new videos (MIN_RALLY=10)
+detect: ## cut rallies from new videos (MIN_RALLY=15)
 	@mkdir -p $(LOGS)
 	$(LOCK_SKIP) /bin/bash $(REPO)/run_volley_highlights.sh --min-rally $(MIN_RALLY)
 

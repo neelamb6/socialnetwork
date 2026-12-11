@@ -275,6 +275,24 @@ def set_thumbnail(cfg, vid, jpg):
 
 
 # ---------------------------------------------------------------- media prep
+def short_clip(cfg, d, path):
+    """Rally under MIN_REEL_SECONDS (ig_config.env, default 15): no Short. Lengths are cached."""
+    lim = float(cfg["_ig"].get("MIN_REEL_SECONDS") or 0)
+    if lim <= 0:
+        return False
+    cp = os.path.join(d["work"], "durations.json")
+    try:
+        cache = json.load(open(cp))
+    except Exception:
+        cache = {}
+    key = f"{os.path.basename(path)}:{os.path.getsize(path)}"
+    if key not in cache:
+        cache[key] = ig.probe(cfg["_ig"], path)[0]
+        with open(cp, "w") as f:
+            json.dump(cache, f)
+    return 0 < cache[key] < lim
+
+
 def clip_queue(cfg, d, h):
     out = []
     for folder in (d["inprogress"], d["posted"]):
@@ -288,6 +306,8 @@ def clip_queue(cfg, d, h):
             if "_rally_" not in n and "highlight_reel" not in n:
                 continue
             if n in h["shorts"]:
+                continue
+            if "_rally_" in n and short_clip(cfg, d, os.path.join(folder, n)):
                 continue
             out.append(os.path.join(folder, n))
     out.sort(key=lambda p: (os.path.getmtime(p), p))

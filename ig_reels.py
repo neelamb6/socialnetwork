@@ -90,6 +90,7 @@ DEFAULTS = {
     "STORY_BEFORE_REEL": "0",   # 1 = post-next also posts the Story first (else use post-status)
     "STORY_SECONDS": "6",      # length of each highlight Story
     "STORY_MAX": "1",          # Stories per rally: only its best real play (0 plays = no Story)
+    "MIN_REEL_SECONDS": "15",  # rallies shorter than this are moved to posted, never a Reel or Short
     "REEL_NEED_PLAY": "0",     # 0 = every rally is a Reel; 1 = only rallies with a real smash/block/dive/dig
                                # (Reel Stories always need a real play)
     "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
@@ -1382,11 +1383,22 @@ def _publish_via_tunnel_once(cfg, meta):
 
 
 # ---------------------------------------------------------------- commands
-def next_reel(cfg, d, q=None, need_story=False):
+def next_reel(cfg, d, q=None, need_story=False, move=True):
     """The rally the next post-next will use, as (clip, meta). Every rally is a Reel unless REEL_NEED_PLAY=1.
     need_story: the first upcoming Reel whose Story is not up yet. Reel Stories post 2 h ahead and
     Reels every 90 min, so this is usually the Reel after the next one; same order as post-next."""
-    for clip in (queue(cfg, d) if q is None else q)[:10 if need_story else 6]:
+    picked = 0
+    for clip in (queue(cfg, d) if q is None else q)[:40]:
+        if too_short(cfg, clip):
+            dur = probe(cfg, clip)[0]
+            if move:
+                shutil.move(clip, os.path.join(d["posted"], os.path.basename(clip)))
+                log(d, f"Skipped {os.path.basename(clip)}: {dur:.0f}s, under {cfg['MIN_REEL_SECONDS']}s "
+                       "(moved to posted; no Reel or Short)")
+            continue
+        picked += 1
+        if picked > (10 if need_story else 6):
+            break
         meta = build(cfg, d, clip)
         no_play = meta.get("mode") == "original" and meta.get("plays") is not None and not meta.get("plays")
         if need_story and no_play:
@@ -1400,6 +1412,16 @@ def next_reel(cfg, d, q=None, need_story=False):
             continue
         return clip, meta
     return None, None
+
+
+def too_short(cfg, clip):
+    """Rally clip under MIN_REEL_SECONDS (highlight reels are never too short)."""
+    if "highlight_reel" in os.path.basename(clip):
+        return False
+    try:
+        return 0 < probe(cfg, clip)[0] < float(cfg.get("MIN_REEL_SECONDS") or 0)
+    except Exception:
+        return False
 
 
 def pending_reel_stories(cfg, d):
@@ -2199,7 +2221,7 @@ def cmd_post_animated(cfg, d):
 
 def cmd_preview_status(cfg, d):
     """Build the Story for the next Reel without posting it."""
-    clip, meta = next_reel(cfg, d, need_story="--again" not in sys.argv)
+    clip, meta = next_reel(cfg, d, need_story="--again" not in sys.argv, move=False)
     if meta is None:
         log(d, "No upcoming Reel without its Story yet; no Story."); return
     plays = story_moments(cfg, d, clip, meta)

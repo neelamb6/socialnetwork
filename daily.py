@@ -21,7 +21,7 @@ Settings (ig_config.env or environment):
   DAY_STORIES=3            Stories per game day
   STORY_GAP_MINUTES=90     time between them
   DELETE_INPUTS=1          0 = keep the videos in inputs/ (they are still only processed once)
-  MIN_RALLY=10             shortest rally to cut (seconds)
+  MIN_RALLY=15             shortest rally to cut (seconds)
 """
 import datetime as dt
 import glob
@@ -36,7 +36,7 @@ sys.path.insert(0, HERE)
 import ig_reels as ig  # noqa: E402
 
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".mkv")
-DEFAULTS = {"DAY_STORIES": "3", "STORY_GAP_MINUTES": "90", "DELETE_INPUTS": "1", "MIN_RALLY": "10"}
+DEFAULTS = {"DAY_STORIES": "3", "STORY_GAP_MINUTES": "90", "DELETE_INPUTS": "1", "MIN_RALLY": "15"}
 
 
 def settings(cfg):
