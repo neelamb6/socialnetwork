@@ -78,6 +78,7 @@ def log(p, msg):
     print(line, flush=True)
     with open(p["log"], "a") as f:
         f.write(line + "\n")
+    ig.logutil.prune_dir(os.path.dirname(p["log"]))
 
 
 def load(p):
@@ -275,7 +276,7 @@ def cmd_post_story(cfg, preview=False, now=False):
         try:
             sid, _ = ig.publish_story(cfg, ig.build_rally_story(cfg, d, clip, meta, play, 0))
         except Exception as e:
-            log(p, f"   Story FAILED: {e}")
+            log(p, f"   Story FAILED: {e}"); ig.logutil.error(os.path.dirname(p["log"]), "game-day Story", e); log(p, "      full details: logs/errors.log")
             ig.on_fail(d, e)
             sys.exit(1)
         dinfo["posted"].append(r["clip"])
@@ -390,7 +391,7 @@ def cmd_post_player_story(cfg, preview=False, now=False):
         try:
             sid, _ = ig.publish_story(cfg, story)
         except Exception as e:
-            log(p, f"   Story FAILED: {e}")
+            log(p, f"   Story FAILED: {e}"); ig.logutil.error(os.path.dirname(p["log"]), "game-day Story", e); log(p, "      full details: logs/errors.log")
             ig.on_fail(d, e)
             sys.exit(1)
         done.append(key)

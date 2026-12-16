@@ -193,7 +193,7 @@ def cmd_make(n=None):
             except Exception as e:
                 idx["fails"][name] = idx["fails"].get(name, 0) + 1
                 json.dump(idx, open(p, "w"), indent=2)
-                ig.log(d, f"   FAILED: {e}"); continue
+                ig.log_error(d, "animate", e); continue
             out = os.path.join(base, "inprogress", f"{name}_ai.mp4")
             finish(cfg, raw, out)
         cap = ig.pick_fresh(d, f"anim_caption_{kind}", CAPTIONS.get(kind, CAPTIONS["smash"]))

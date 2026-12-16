@@ -18,7 +18,7 @@ Downloads support resume (HTTP Range); "Download all" streams one .zip (no compr
 Controls tab: run any step by hand (status, previews, cut rallies/plays, post a Reel, Story,
 carousel, Short or full video) and watch its output live. Previews show the built video/photos
 right on the page and post nothing. Jobs use the same locks as the schedule, so a button never
-runs on top of the scheduler doing the same thing. Logs tab: the last lines of every log.
+runs on top of the scheduler doing the same thing. Logs tab: every log, last 3 days, nothing cut (errors.log has full error details).
 """
 import datetime as dt
 import hmac
@@ -124,7 +124,7 @@ ACTIONS = {
     "post-video":       ("Post now", "Upload a full video", "next full game video from inputs to YouTube", _sh("yt_posts.py", "post-video"), "yt", True),
     "ig-resume":        ("Fix", "Resume Instagram", "clear the pause after a token / limit error", None, None, False),
 }
-LOGS = ["daily.log", "instagram.log", "youtube.log", "daily_cron.log", "ig_reels.log", "animate.log", "upload.log"]
+LOGS = ["errors.log", "daily.log", "instagram.log", "youtube.log", "daily_cron.log", "ig_reels.log", "animate.log", "upload.log"]
 MEDIA = (".mp4", ".mov", ".jpg", ".jpeg", ".png")
 JOBS, JLOCK = {}, threading.Lock()
 
@@ -218,12 +218,15 @@ def job_info(j, full=True):
     return d
 
 
-def tail(path, n=150):
+def tail(path, n=None):
+    """The whole log (logs keep the last 3 days; nothing is cut by line count)."""
     if not os.path.exists(path):
         return "(no log yet)"
     with open(path, "rb") as f:
-        f.seek(0, 2); size = f.tell(); f.seek(max(0, size - 60000))
-        return b"\n".join(f.read().splitlines()[-n:]).decode(errors="replace")
+        data = f.read()
+    if n:
+        data = b"\n".join(data.splitlines()[-n:])
+    return data.decode(errors="replace") or "(empty: nothing logged in the last 3 days)"
 
 
 # ---------------------------------------------------------------- schedule (Schedule tab)

@@ -90,6 +90,7 @@ def log(d, msg):
     print(line, flush=True)
     with open(os.path.join(d["logs"], "youtube.log"), "a") as f:
         f.write(line + "\n")
+    ig.logutil.prune_dir(d["logs"])
 
 
 def history(d):
@@ -205,7 +206,7 @@ def api(cfg, method, path, params=None, body=None):
             raw = r.read()
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"YouTube API error {e.code}: {e.read().decode(errors='ignore')[:600]}")
+        raise RuntimeError(f"YouTube API error {e.code}: {e.read().decode(errors='ignore')}")
 
 
 # ---------------------------------------------------------------- resumable upload
@@ -220,7 +221,7 @@ def upload(cfg, path, meta, d, label):
         with urllib.request.urlopen(init, context=ig.SSL_CTX, timeout=60) as r:
             loc = r.headers["Location"]
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"YouTube upload start failed {e.code}: {e.read().decode(errors='ignore')[:600]}")
+        raise RuntimeError(f"YouTube upload start failed {e.code}: {e.read().decode(errors='ignore')}")
     chunk = 16 * 1024 * 1024
     pos, tries = 0, 0
     with open(path, "rb") as f:
@@ -245,7 +246,7 @@ def upload(cfg, path, meta, d, label):
                     tries += 1; time.sleep(5 * tries)
                     pos = _resume_pos(cfg, loc, size)
                     continue
-                raise RuntimeError(f"YouTube upload failed {e.code}: {e.read().decode(errors='ignore')[:600]}")
+                raise RuntimeError(f"YouTube upload failed {e.code}: {e.read().decode(errors='ignore')}")
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
                 if tries >= 5:
                     raise RuntimeError(f"YouTube upload failed: {e}")
@@ -407,7 +408,7 @@ def cmd_post_short(cfg, d):
     try:
         res = upload(cfg, short, meta, d, "Short")
     except Exception as e:
-        log(d, f"   FAILED: {e}"); sys.exit(1)
+        log(d, f"   FAILED: {e}"); ig.logutil.error(d["logs"], "youtube", e); sys.exit(1)
     vid = res["id"]
     h["shorts"][name] = {"video_id": vid, "url": f"https://youtube.com/shorts/{vid}", "title": title,
                          "posted_at": dt.datetime.now().isoformat(timespec="seconds")}
@@ -444,7 +445,7 @@ def cmd_post_video(cfg, d):
     try:
         res = upload(cfg, v, meta, d, "Video")
     except Exception as e:
-        log(d, f"   FAILED: {e}"); sys.exit(1)
+        log(d, f"   FAILED: {e}"); ig.logutil.error(d["logs"], "youtube", e); sys.exit(1)
     vid = res["id"]
     h["videos"][name] = {"video_id": vid, "url": f"https://youtu.be/{vid}", "title": title,
                          "posted_at": dt.datetime.now().isoformat(timespec="seconds")}

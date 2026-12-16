@@ -38,6 +38,7 @@ import base64, datetime as dt, json, os, random, re, shutil, subprocess, sys, ti
 import urllib.parse, urllib.request, urllib.error
 
 import ssl
+import logutil
 
 
 def _ssl_ctx():
@@ -76,11 +77,12 @@ DEFAULTS = {
     "GRAPH_VERSION": "v25.0",
     "OUTPUTS_DIR": os.path.join(os.path.dirname(HERE), "artifacts", "volleyball", "outputs"),
     "POSTS_PER_DAY": "10",
-    "POST_TIMES": "08:00,09:00,10:30,12:00,13:30,15:00,16:30,18:00,19:30,21:00",
+    "POST_TIMES": "07:30,09:00,11:00,12:30,15:00,17:30,18:30,19:30,20:30,21:30",
     "CLIP_PATTERN": "_rally_",          # only files containing this are posted
     "INCLUDE_HIGHLIGHT_REELS": "0",
     "SHARE_TO_FEED": "1",
-    "MEDIA_HOST": "auto",      # auto = Cloudflare temporary link, backup (litterbox, 1 h) if it fails; tunnel; litterbox
+    "MEDIA_HOST": "auto",      # auto = Cloudinary if CLOUDINARY_URL is set, else Cloudflare link, then litterbox
+    "CLOUDINARY_URL": "",      # cloudinary://<api_key>:<api_secret>@<cloud_name> (free account; files deleted after posting)
     "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
     "GEMINI_TEXT_MODEL": "gemini-3.5-flash-lite",
     "HASHTAGS": "#volleyball #beachvolleyball #rally #sandvolleyball #volleyballlife",
@@ -249,9 +251,19 @@ def dirs(cfg):
 
 def log(d, msg):
     line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}"
-    print(line)
+    print(line, flush=True)
     with open(d["log"], "a") as f:
         f.write(line + "\n")
+    logutil.prune_dir(os.path.dirname(d["log"]))
+
+
+def log_error(d, where, err, **context):
+    """Short line in the normal log + every detail (API reply, request, traceback) in logs/errors.log."""
+    log(d, f"   {where} FAILED: {err}")
+    for k, v in context.items():
+        log(d, f"      {k}: {v}")
+    logutil.error(os.path.dirname(d["log"]), f"instagram {where}", err, context)
+    log(d, "      full details: logs/errors.log")
 
 
 # ---------------------------------------------------------------- queue
@@ -1097,9 +1109,14 @@ def publish_story(cfg, story_path):
                           {"media_type": "STORIES", "video_url": tun.link(name)})
                 return wait_and_publish(cfg, c["id"], on_finished=tun.close)
             except RuntimeError as e:
-                if backup or isinstance(tun, _Litter) or tun.served["hits"] or "processing failed" not in str(e) \
+                if "processing failed" in str(e):
+                    e = RuntimeError(f"{e} [link: {tun.kind}; " + (
+                        "Instagram downloaded it, so the video file itself was refused]" if tun.served["hits"] and
+                        not isinstance(tun, (_Litter, _Cloudinary)) else
+                        "Instagram never downloaded it: link problem]" if not tun.served["hits"] else "]"))
+                if backup or isinstance(tun, (_Litter, _Cloudinary)) or tun.served["hits"] or "processing failed" not in str(e) \
                         or cfg.get("MEDIA_HOST", "auto") != "auto":
-                    raise
+                    raise e
                 print("   Instagram never downloaded the Story from the temporary link; trying the backup link")
             finally:
                 tun.close()
@@ -1128,7 +1145,11 @@ def graph(cfg, method, path, params=None):
         with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method), context=SSL_CTX, timeout=120) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"Instagram API error {e.code}: {e.read().decode(errors='ignore')[:500]}")
+        shown = {k: v for k, v in params.items() if k != "access_token"}
+        raise RuntimeError(f"Instagram API error {e.code}: {e.read().decode(errors='ignore')}\n"
+                           f"      request: {method} {cfg['GRAPH_HOST']}/{cfg['GRAPH_VERSION']}/{path} {json.dumps(shown)[:2000]}")
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Instagram API unreachable ({method} {path}): {e.reason}")
 
 
 RATE_CODES = {4, 17, 32, 613}                     # Meta "too many calls" errors: wait, don't pause
@@ -1234,7 +1255,7 @@ def publish_resumable(cfg, meta):
         with urllib.request.urlopen(req, context=SSL_CTX, timeout=600) as r:
             up = json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"upload failed {e.code}: {e.read().decode(errors='ignore')[:400]}")
+        raise RuntimeError(f"upload failed {e.code}: {e.read().decode(errors='ignore')}")
     if up and up.get("success") is False:
         raise RuntimeError(f"upload rejected: {up}")
     return wait_and_publish(cfg, cid)
@@ -1278,10 +1299,75 @@ class _Litter:
         pass
 
 
+class _Cloudinary:
+    """Main public link: files go to your free Cloudinary account just for the post, then are deleted.
+    Meta downloads reliably from res.cloudinary.com (Cloudflare tunnel links are often refused).
+    Set CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name> in ig_config.env.
+    Files are stored as-is (no re-encoding), so quality is unchanged."""
+
+    def __init__(self, cfg, folder, names):
+        import hashlib
+        m = re.match(r"cloudinary://([^:]+):([^@]+)@(.+)", cfg.get("CLOUDINARY_URL", "").strip())
+        if not m:
+            raise LinkError("CLOUDINARY_URL is not set (cloudinary://key:secret@cloud)")
+        self.key, self.secret, self.cloud = m.groups()
+        self._h = hashlib
+        self.kind, self.urls, self.ids, self.served = "Cloudinary link", {}, [], {"bytes": 0, "hits": 1}
+        for n in names:
+            rtype = "video" if n.lower().endswith((".mp4", ".mov")) else "image"
+            pid = f"volley_tmp/{dt.datetime.now():%Y%m%d_%H%M%S}_{os.path.splitext(n)[0]}"
+            r = self._call(f"{rtype}/upload", {"public_id": pid}, os.path.join(folder, n))
+            if not r.get("secure_url"):
+                raise LinkError(f"Cloudinary upload failed: {r}")
+            self.urls[n] = r["secure_url"]; self.ids.append((rtype, pid))
+
+    def _call(self, what, params, file=None):
+        import uuid
+        params = dict(params, timestamp=str(int(time.time())))
+        sig = "&".join(f"{k}={params[k]}" for k in sorted(params)) + self.secret
+        params.update(api_key=self.key, signature=self._h.sha1(sig.encode()).hexdigest())
+        b = uuid.uuid4().hex
+        body = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                        for k, v in params.items())
+        if file:
+            body += (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{os.path.basename(file)}"\r\n'
+                     "Content-Type: application/octet-stream\r\n\r\n").encode() + open(file, "rb").read() + b"\r\n"
+        body += f"--{b}--\r\n".encode()
+        req = urllib.request.Request(f"https://api.cloudinary.com/v1_1/{self.cloud}/{what}", data=body,
+                                     method="POST", headers={"Content-Type": f"multipart/form-data; boundary={b}"})
+        try:
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=600) as r:
+                return json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            raise LinkError(f"Cloudinary error {e.code}: {e.read().decode(errors='ignore')}")
+        except urllib.error.URLError as e:
+            raise LinkError(f"Cloudinary unreachable: {e.reason}")
+
+    def link(self, name):
+        return self.urls[name]
+
+    def close(self):
+        """Delete the files once Instagram has them (called after processing and at the end)."""
+        for rtype, pid in self.ids:
+            try:
+                self._call(f"{rtype}/destroy", {"public_id": pid, "invalidate": "true"})
+            except Exception:
+                pass
+        self.ids = []
+
+
 def public_host(cfg, folder, names, avoid_tunnel=False):
-    """A public link for the files Instagram must download. MEDIA_HOST: auto (Cloudflare link,
-    then the backup when it fails), tunnel, or litterbox."""
+    """A public link for the files Instagram must download.
+    MEDIA_HOST=auto: Cloudinary when CLOUDINARY_URL is set, otherwise the Cloudflare temporary link,
+    then litterbox. Or force one: cloudinary, tunnel, litterbox."""
     mode = cfg.get("MEDIA_HOST", "auto")
+    if mode == "cloudinary" or (mode == "auto" and cfg.get("CLOUDINARY_URL", "").strip()):
+        try:
+            return _Cloudinary(cfg, folder, names)
+        except LinkError as e:
+            if mode == "cloudinary":
+                raise
+            print(f"   Cloudinary failed ({e}); trying the temporary link")
     if mode != "litterbox" and not avoid_tunnel:
         try:
             return _Tunnel(folder)
@@ -1399,13 +1485,14 @@ class _Tunnel:
     def _start(self, exe, port):
         self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        self.url, last, t0 = None, [], time.time()
+        self.url, last, t0, self.out = None, [], time.time(), []
         while time.time() - t0 < 60 and not self.url:
             line = self.proc.stderr.readline()
             if not line and self.proc.poll() is not None:
                 break
+            self.out.append(line.rstrip())
             if " ERR " in line or "error" in line.lower():
-                last.append(line.strip()[-160:])
+                last.append(line.strip())
             m = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com", line or "")
             if m:
                 self.url = m.group(0)
@@ -1421,9 +1508,11 @@ class _Tunnel:
             if "Registered tunnel connection" in line or "Connection registered" in line:
                 __import__("threading").Thread(target=lambda p=self.proc: [None for _ in p.stderr], daemon=True).start()
                 return True, ""
+            self.out.append(line.rstrip())
             if " ERR " in line:
-                last.append(line.strip()[-160:])
-        return False, (last[-1] if last else "link did not connect")
+                last.append(line.strip())
+        return False, (last[-1] if last else "link did not connect") + \
+            "\n      cloudflared output:\n" + "\n".join("        " + l for l in self.out[-200:])
 
     def _stop_proc(self):
         try:
@@ -1476,7 +1565,7 @@ def _publish_via_tunnel_once(cfg, meta, backup=False):
                 size = os.path.getsize(meta["reel"])
                 got = tun.served["bytes"]
                 hint = (f"Instagram could not process the video from the {tun.kind}"
-                        if isinstance(tun, _Litter) else
+                        if isinstance(tun, (_Litter, _Cloudinary)) else
                         "Instagram never downloaded the video: link problem"
                         if not tun.served["hits"] else
                         f"Instagram downloaded {got / 1e6:.0f} of {size / 1e6:.0f} MB"
@@ -1556,16 +1645,25 @@ def cmd_link_test(cfg, d):
     import tempfile
     folder = tempfile.mkdtemp()
     open(os.path.join(folder, "test.txt"), "w").write("volleyball link test")
-    for name, backup in (("Cloudflare temporary link", False), ("backup link (litterbox)", True)):
+    tests = [("Cloudinary (main link)", lambda: _Cloudinary(cfg, folder, ["test.jpg"]))] if cfg.get("CLOUDINARY_URL") else \
+        [("Cloudinary", None)]
+    tests += [("Cloudflare temporary link", lambda: _Tunnel(folder)), ("backup link (litterbox)", lambda: _Litter(folder, ["test.jpg"]))]
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=320x320", "-frames:v", "1",
+                    os.path.join(folder, "test.jpg")])
+    want = open(os.path.join(folder, "test.jpg"), "rb").read()
+    for name, make in tests:
+        if make is None:
+            print(f"{name}: not set up (add CLOUDINARY_URL to ig_config.env; most reliable for Instagram)"); continue
         try:
-            h = _Tunnel(folder) if not backup else _Litter(folder, ["test.txt"])
-            req = urllib.request.Request(h.link("test.txt"), headers={"User-Agent": "facebookexternalhit/1.1"})
-            ok = urllib.request.urlopen(req, context=SSL_CTX, timeout=30).read() == b"volleyball link test"
-            print(f"{name}: {'WORKS' if ok else 'wrong content'}  {h.link('test.txt')}")
+            h = make()
+            req = urllib.request.Request(h.link("test.jpg"), headers={"User-Agent": "facebookexternalhit/1.1"})
+            ok = urllib.request.urlopen(req, context=SSL_CTX, timeout=30).read() == want
+            print(f"{name}: {'WORKS' if ok else 'wrong content'}  {h.link('test.jpg')}")
             h.close()
         except Exception as e:
             print(f"{name}: FAILED - {e}")
-    print("If the Cloudflare link fails but the backup works, posting uses the backup automatically (MEDIA_HOST=auto).")
+    print("Note: 'WORKS' means anyone can open it. Meta may still refuse some hosts (often Cloudflare links);\n"
+          "Cloudinary is the one Meta reliably accepts. Errors with full details: logs/errors.log")
 
 
 def cmd_post_next(cfg, d):
@@ -1622,7 +1720,7 @@ def cmd_post_next(cfg, d):
     except SystemExit:
         raise
     except Exception as e:
-        log(d, f"   FAILED: {e}")
+        log_error(d, "Reel", e, clip=clip and os.path.basename(clip))
         on_fail(d, e)
         try:
             if _media_error(e) and clip and os.path.exists(clip):
@@ -1703,7 +1801,7 @@ def _http_json(url, params):
         with urllib.request.urlopen(url + "?" + urllib.parse.urlencode(params), context=SSL_CTX, timeout=60) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise RuntimeError(f"{e.code}: {e.read().decode(errors='ignore')[:400]}")
+        raise RuntimeError(f"{e.code}: {e.read().decode(errors='ignore')}")
 
 
 def _ig_login(cfg):
@@ -1827,7 +1925,7 @@ def cmd_check_token(cfg, d, renew=True):
             exp, _ = _token_expiry(cfg, tok)
             _cfg_set({"IG_TOKEN_EXPIRES": dt.datetime.fromtimestamp(exp).isoformat(timespec="minutes") if exp else "never"})
     except Exception as e:
-        log(d, f"Token PROBLEM: {str(e)[:300]}\n   Get a new token, then: ./dock make ig-token  (or phone page > Controls)")
+        log(d, f"Token PROBLEM: {e}\n   Get a new token, then: ./dock make ig-token  (or phone page > Controls)")
         return
     if not exp:
         log(d, "Token OK (does not expire)"); return
@@ -2282,7 +2380,7 @@ def cmd_post_carousel(cfg, d):
                 break
             except RuntimeError as e:
                 tun.close()
-                if backup or isinstance(tun, _Litter) or "2207052" not in str(e) or cfg.get("MEDIA_HOST", "auto") != "auto":
+                if backup or isinstance(tun, (_Litter, _Cloudinary)) or "2207052" not in str(e) or cfg.get("MEDIA_HOST", "auto") != "auto":
                     raise
                 backup = True
                 log(d, "   Instagram could not fetch the photos from the temporary link; trying the backup link")
@@ -2297,7 +2395,7 @@ def cmd_post_carousel(cfg, d):
         finally:
             tun.close()
     except Exception as e:
-        log(d, f"   FAILED: {e}")
+        log_error(d, "Carousel", e, photos=", ".join(os.path.basename(p["file"]) for p in meta.get("photos", [])))
         on_fail(d, e)
         sys.exit(1)
     hist_path = os.path.join(d["work"], "history.json")
@@ -2360,7 +2458,7 @@ def cmd_post_animated(cfg, d):
     try:
         mid, link = publish(cfg, meta)
     except Exception as e:
-        log(d, f"   FAILED: {e}")
+        log_error(d, "post", e)
         on_fail(d, e)
         sys.exit(1)
     shutil.move(clip, os.path.join(done, os.path.basename(clip)))
@@ -2421,7 +2519,7 @@ def cmd_post_status(cfg, d):
     try:
         post_stories(cfg, d, clip, meta, again)
     except Exception as e:
-        log(d, f"   Story FAILED: {e}")
+        log_error(d, "Story", e)
         on_fail(d, e)
         sys.exit(1)
     log(d, "   Done. Clip stays in inprogress; run post-next to post the Reel.")
@@ -2523,7 +2621,7 @@ def cmd_post_play(cfg, d, n=1):
         try:
             sid, _ = publish_story(cfg, story)
         except Exception as e:
-            log(d, f"   Story FAILED: {e}")
+            log_error(d, "Story", e)
             on_fail(d, e)
             sys.exit(1)
         for ext in (".mp4", ".jpg", ".json"):
