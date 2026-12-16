@@ -227,6 +227,9 @@ def sign_in_state(cfg, check=True):
             return {"ok": False, "text": "EXPIRED", "note": str(e), "days_left": 0}
         except Exception as e:
             return {"ok": False, "text": "error", "note": f"could not reach Google: {e}", "days_left": left}
+    if check and left is not None and left <= 0:     # still refreshing past 7 days = app is In production
+        left = None
+        since += " (still working after 7 days, so no weekly expiry)"
     note = f"signed in {since}"
     if left is not None:
         note += (f", Google ends it in about {left:.1f} days (app in Testing mode)" if left > 0
