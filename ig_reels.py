@@ -88,8 +88,11 @@ DEFAULTS = {
     "HASHTAGS": "#volleyball #beachvolleyball #rally #sandvolleyball #volleyballlife",
     "INTRO_SECONDS": "2.5",
     "COVER_ZOOM": "1.35",       # zoom toward the action on the cover (1.0 = full frame)
-    "CAROUSEL_SIZE": "10",
-    "CAROUSEL_EVERY_DAYS": "3",   # cron runs post-carousel --if-due daily; posts every N days      # photos per carousel post (Instagram allows 2-10)
+    "CAROUSEL_SIZE": "6",          # at most this many photos (only the best; 2-10)
+    "CAROUSEL_MIN_PHOTOS": "3",    # fewer good photos than this = no carousel that time
+    "CAROUSEL_MIN_SHARP": "0.10",  # player sharpness needed (motion-blurred shots score ~0.08)
+    "CAROUSEL_MIN_PLAYER": "0.22", # player at least this share of the frame height (no tiny far players)
+    "CAROUSEL_EVERY_DAYS": "3",   # cron runs post-carousel --if-due daily; posts every N days
     "STORY_BEFORE_REEL": "0",   # 1 = post-next also posts the Story first (else use post-status)
     "STORY_SECONDS": "6",      # length of each highlight Story
     "STORY_MAX": "1",          # Stories per rally: only its best real play (0 plays = no Story)
@@ -2178,6 +2181,86 @@ def pose_moments(cfg, d, clip):
     return cache[key]
 
 
+def _hf(f):
+    """Fine-detail level of a grey image (motion blur and soft focus lower it)."""
+    import numpy as np
+    b = (f[:-2, :-2] + f[:-2, 1:-1] + f[:-2, 2:] + f[1:-1, :-2] + f[1:-1, 1:-1] + f[1:-1, 2:]
+         + f[2:, :-2] + f[2:, 1:-1] + f[2:, 2:]) / 9
+    return float(np.abs(f[1:-1, 1:-1] - b).mean() / (f.std() + 1))
+
+
+def photo_review(cfg, clip, play, w, h, span=0.35):
+    """Review every frame around the play like a photographer would and keep the best one:
+    the same player must be in it, the ball must be at their hands (smash/block), and of those
+    frames the one where the player is sharpest wins.
+    Returns {t, box, sharp, size, ball} or {"reject": reason}.
+    sharp = fine detail on the player, measured at a fixed size (motion blur / soft focus lower it).
+    size  = player height / frame height."""
+    import numpy as np
+    from PIL import Image
+    import best_plays
+    m, det = pose_model(), best_plays.ball_model()
+    try:
+        fr = subprocess.run([cfg.get("FFPROBE") or "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                             "stream=r_frame_rate", "-of", "csv=p=0", clip], capture_output=True, text=True).stdout.strip()
+        a_, b_ = fr.split("/")[:2]; fps = float(a_) / float(b_ or 1)
+    except Exception:
+        fps = 30.0
+    st = max(0.0, play["t"] - span)
+    p = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-ss", f"{st:.3f}", "-t", f"{2 * span:.3f}", "-i", clip, "-an",
+                          "-f", "rawvideo", "-pix_fmt", "bgr24", "-"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    bx = play["box"]
+    cx0, h0 = (bx[0] + bx[2]) / 2 * w, (bx[3] - bx[1]) * h
+    need_ball = play["kind"] in ("smash", "hit", "block")
+    best, k, seen, with_ball = None, 0, 0, 0
+    step = 2 if fps > 31 else 1                             # 60 fps: every other frame is plenty
+    while True:
+        raw = p.stdout.read(w * h * 3)
+        if len(raw) < w * h * 3:
+            break
+        t = st + k / fps; k += 1
+        if (k - 1) % step:
+            continue
+        img = np.frombuffer(raw, np.uint8).reshape(h, w, 3)
+        near = [q for q in best_plays._people(m(img, verbose=False, imgsz=1280)[0], h)
+                if abs(q["cx"] - cx0) < 0.5 * max(h0, q["h"]) and 0.7 < q["h"] / max(h0, 1) < 1.45]
+        if not near:
+            continue
+        seen += 1
+        q = min(near, key=lambda q: abs(q["cx"] - cx0))
+        x0, y0, x1, y1 = [int(v) for v in q["box"]]
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        if x1 - x0 < 16 or y1 - y0 < 16:
+            continue
+        ball = None
+        if need_ball:
+            r = det(img, verbose=False, imgsz=1920, classes=[32], conf=0.12)[0]
+            ph = y1 - y0
+            for bb in (r.boxes.xyxy.cpu().numpy() if r.boxes is not None else []):
+                bcx, bcy = (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
+                # at the hands: above the shoulders-ish, within reach of the raised arms
+                if abs(bcx - (x0 + x1) / 2) < 0.55 * ph and y0 - 0.5 * ph < bcy < y0 + 0.3 * ph:
+                    ball = [float(bcx) / w, float(bcy) / h]; break
+            if ball is None:
+                continue
+            with_ball += 1
+        crop = Image.fromarray(img[y0:y1, x0:x1, 1])
+        f_ = 256 / max(crop.width, crop.height)              # same size for everyone (standing or laid out)
+        crop = crop.resize((max(8, int(crop.width * f_)), max(8, int(crop.height * f_))), Image.BILINEAR)
+        sharp = _hf(np.asarray(crop, np.float32))
+        sc = sharp - 0.05 * abs(t - play["t"])
+        if best is None or sc > best["_s"]:
+            top = min(y0 / h, ball[1] - 0.03) if ball else y0 / h
+            best = {"t": round(t, 3), "box": [x0 / w, max(0.0, top), x1 / w, y1 / h], "sharp": round(sharp, 4),
+                    "size": round(max(y1 - y0, 0.8 * (x1 - x0)) / h, 3), "ball": ball, "_s": sc}
+    p.stdout.close(); p.wait()
+    if best:
+        best.pop("_s"); return best
+    if not seen:
+        return {"reject": "player not found around the play"}
+    return {"reject": "ball not at the player's hands in any frame" if need_ball else "player too small"}
+
+
 def _sharpest_time(cfg, clip, t, box, w, h):
     """Pick the least motion-blurred frame (+-0.3 s) on the player."""
     import numpy as np
@@ -2280,7 +2363,7 @@ def carousel_photo(cfg, clip, out, moment, num=None, cover=False):
     from PIL import Image
     dur, w, h = probe(cfg, clip)
     box = moment["box"]
-    t = _sharpest_time(cfg, clip, moment["t"], box, w, h)
+    t = moment["t"] if moment.get("reviewed") else _sharpest_time(cfg, clip, moment["t"], box, w, h)
     img = still_frame(cfg, clip, t)
     pcx, pcy = (box[0] + box[2]) / 2 * w, (box[1] + box[3]) / 2 * h
     ph = (box[3] - box[1]) * h
@@ -2310,6 +2393,9 @@ def carousel_photo(cfg, clip, out, moment, num=None, cover=False):
 
 
 def build_carousel(cfg, d):
+    """Pick the photos like an editor: every candidate play is reviewed frame by frame
+    (photo_review) and only sharp, close, real-contact shots survive. Quality over quantity:
+    fewer than CAROUSEL_MIN_PHOTOS good ones = no carousel this time."""
     if pose_model() is None:
         sys.exit("The photo post needs the free pose detector (finds spikes, blocks and dives).\n"
                  "Install it once:  python3 -m pip install ultralytics")
@@ -2320,38 +2406,61 @@ def build_carousel(cfg, d):
         hist = {}
     used = set(hist.get("carousel_clips", []))
     n = max(2, min(10, int(cfg["CAROUSEL_SIZE"])))
-    look = int(cfg.get("CAROUSEL_LOOKAHEAD", "25"))
+    need = max(2, min(n, int(cfg.get("CAROUSEL_MIN_PHOTOS", "3"))))
+    look = int(cfg.get("CAROUSEL_LOOKAHEAD", "60"))
     min_score = float(cfg.get("CAROUSEL_MIN_SCORE", "1.0"))
+    min_sharp = float(cfg.get("CAROUSEL_MIN_SHARP", "0.10"))
+    min_size = float(cfg.get("CAROUSEL_MIN_PLAYER", "0.22"))
     clips = [c for c in queue(cfg, d) if "highlight_reel" not in c
              and os.path.basename(c) not in used][:look]
-    ranked = []
+    good, review = [], []
     for c in clips:
-        print(f"   checking {os.path.basename(c)} ...", flush=True)
-        ms = [dict(p, kind={"smash": "hit"}.get(p["kind"], p["kind"]))
-              for p in (clip_plays(cfg, d, c) or []) if p["kind"] in ("smash", "block", "dive")]
-        if ms and ms[0]["score"] >= min_score:
-            ranked.append((ms[0]["score"], c, ms[0]))
-            print(f"      {ms[0]['kind']} at {ms[0]['t']:.1f}s  (score {ms[0]['score']:.2f})")
-        else:
-            print("      no strong play, skipped")
-    ranked.sort(key=lambda z: -z[0])
-    ranked = ranked[:n]
-    if len(ranked) < 2:
-        return None
+        name = os.path.basename(c)
+        plays = [dict(p, kind={"smash": "hit"}.get(p["kind"], p["kind"]))
+                 for p in (clip_plays(cfg, d, c) or []) if p["kind"] in ("smash", "block", "dive")]
+        plays = [p for p in plays if p["score"] >= min_score][:3]
+        if not plays:
+            review.append(f"{name}: no strong smash/block/dive"); continue
+        dur, w, h = probe(cfg, c)
+        best = None
+        for p in plays:
+            r = photo_review(cfg, c, p, w, h)
+            why = r.get("reject") or ("blurry (sharpness %.3f < %.3f)" % (r["sharp"], min_sharp) if r["sharp"] < min_sharp
+                                      else "player too far/small (%.0f%% of frame < %.0f%%)" % (100 * r["size"], 100 * min_size)
+                                      if r["size"] < min_size else None)
+            if why:
+                review.append(f"{name} {p['kind']} {p['t']:.1f}s: REJECTED, {why}"); continue
+            q = p["score"] * (r["sharp"] / min_sharp) * min(1.5, r["size"] / min_size)
+            review.append(f"{name} {p['kind']} {r['t']:.2f}s: ok (sharp {r['sharp']:.3f}, player {100 * r['size']:.0f}%, quality {q:.2f})")
+            if best is None or q > best[0]:
+                best = (q, c, dict(p, t=r["t"], box=r["box"], reviewed=True, sharp=r["sharp"]))
+        if best:
+            good.append(best)
+        print("   " + review[-1], flush=True)
+    good.sort(key=lambda z: -z[0])
+    picked = good[:n]
     wd = os.path.join(d["work"], "_carousel")
     shutil.rmtree(wd, ignore_errors=True); os.makedirs(wd)
+    open(os.path.join(wd, "review.txt"), "w").write(
+        f"Photo review {dt.datetime.now():%Y-%m-%d %H:%M}: {len(good)} good shots in {len(clips)} clips, "
+        f"posting the best {len(picked)} (needs {need}).\n" + "\n".join(review) + "\n")
+    if len(picked) < need:
+        log(d, f"Carousel: only {len(picked)} photo(s) passed the review (need {need}); not posting a weak "
+               f"carousel. Details: .ig_work/_carousel/review.txt")
+        return None
     photos = []
     jokes_used = set()
-    for i, (sc, c, mo) in enumerate(ranked):           # best play first
+    for i, (sc, c, mo) in enumerate(picked):           # best photo first (it's the cover)
         pool = [j for j in FUNNY.get(mo["kind"], FUNNY["hit"]) if j not in jokes_used] or FUNNY["hit"]
         mo = dict(mo, joke=random.choice(pool)); jokes_used.add(mo["joke"])
         out = os.path.join(wd, f"photo_{i + 1:02d}.jpg")
         t = carousel_photo(cfg, c, out, mo, num=i + 1, cover=(i == 0))
         photos.append({"clip": os.path.basename(c), "t": round(t, 2), "kind": mo["kind"], "joke": mo["joke"],
-                       "score": sc, "file": out})
+                       "score": round(sc, 3), "sharp": mo["sharp"], "file": out})
     caption = f"{pick_fresh(d, 'carousel_caption', CAROUSEL_CAPTIONS)}\n\n{CAROUSEL_TAGS}"
-    meta = {"photos": photos, "caption": caption}
+    meta = {"photos": photos, "caption": caption, "reviewed": 2}
     json.dump(meta, open(os.path.join(wd, "meta.json"), "w"), indent=2)
+    log(d, f"Carousel: {len(photos)} photos passed the review (of {len(good)} good shots).")
     return meta
 
 
@@ -2369,7 +2478,7 @@ def _wait_ready(cfg, cid):
 def cmd_preview_carousel(cfg, d):
     meta = build_carousel(cfg, d)
     if not meta:
-        print("Need at least 2 new clips in inprogress for a photo post."); return
+        print("Not enough photos passed the review; see .ig_work/_carousel/review.txt"); return
     print("Delete any photo you don't like from that folder; post-carousel posts what is left.")
     print(f"\n{len(meta['photos'])} photos in {os.path.join(d['work'], '_carousel')}")
     print(f"caption: {meta['caption']}")
@@ -2390,9 +2499,11 @@ def cmd_post_carousel(cfg, d):
             log(d, f"Carousel: last one {last[:10]}, next in {every} days."); return
     wd = os.path.join(d["work"], "_carousel")
     mp = os.path.join(wd, "meta.json")
-    meta = json.load(open(mp)) if os.path.exists(mp) else build_carousel(cfg, d)
+    meta = json.load(open(mp)) if os.path.exists(mp) else None
+    if not meta or meta.get("reviewed") != 2:          # old sets were never reviewed: build a new one
+        meta = build_carousel(cfg, d)
     if not meta:
-        log(d, "Need at least 2 new clips in inprogress for a photo post."); return
+        log(d, "Carousel: not enough photos passed the review; nothing posted (tries again next time)."); return
     log(d, f"Posting photo carousel ({len(meta['photos'])} photos)")
     try:
         meta["photos"] = [p for p in meta["photos"] if os.path.exists(p["file"])]
