@@ -244,12 +244,13 @@ def auth_link(cfg, port=8765):
 
 def finish_auth(cfg, pasted, port=8765):
     """pasted = the whole address Google sent the browser to (http://127.0.0.1:8765/?code=...) or the code."""
-    pasted = pasted.strip()
-    q = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query) if "://" in pasted or "?" in pasted else {}
-    if q.get("error"):
-        raise SignInError("Google said: " + q["error"][0])
-    code = (q.get("code") or [pasted])[0]
-    m = re.match(r"https?://127\.0\.0\.1:(\d+)", pasted)
+    pasted = pasted.strip().strip('"\u201c\u201d\'')
+    err = re.search(r"[?&]error=([^&\s\"\u201d]+)", pasted)
+    if err:
+        raise SignInError("Google said: " + urllib.parse.unquote(err[1]))
+    m = re.search(r"[?&]code=([^&\s\"\u201d]+)", pasted)
+    code = urllib.parse.unquote(m[1]) if m else pasted
+    m = re.search(r"127\.0\.0\.1:(\d+)", pasted)
     redirect = f"http://127.0.0.1:{m[1] if m else port}"
     c = client(cfg)
     tok = _post_form(c["token_uri"], {"code": code, "client_id": c["client_id"], "client_secret": c["client_secret"],
