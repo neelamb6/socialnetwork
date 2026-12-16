@@ -331,9 +331,9 @@ def progress():
     out = []
     try:
         cfg = ig.load_config(); d = ig.dirs(cfg)
-        n = ig.posted_today(d)
+        n, nm = ig.posted_today(d, "schedule"), ig.posted_today(d, "manual")
         q = len([f for f in os.listdir(d["inprogress"]) if cfg["CLIP_PATTERN"] in f and f.lower().endswith(VIDEO_EXT)])
-        out.append({"name": "Reels today", "value": f"{n} / {cfg['POSTS_PER_DAY']}", "note": f"{q} rally clips waiting"})
+        out.append({"name": "Reels today", "value": f"{n} / {cfg['POSTS_PER_DAY']}", "note": f"scheduled; {nm} more by hand (not counted). {q} rally clips waiting"})
         out.append({"name": "Reel Stories today", "value": str(ig.reel_stories_today(d)),
                     "note": "one per Reel with a smash, block, dive or dig"})
         try:

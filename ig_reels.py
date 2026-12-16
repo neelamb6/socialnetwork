@@ -280,17 +280,35 @@ def queue(cfg, d):
     return [f for f in files if os.path.basename(f) not in sk]
 
 
-def posted_today(d):
+SCHEDULED = "--scheduled" in sys.argv          # set by docker/crontab; buttons and make = by hand
+
+
+def posted_today(d, source=None):
+    """Reels posted today (saved in posted/*.json on the mounted folder, so restarts don't reset it).
+    source="schedule": only scheduled ones (the daily limit); "manual": only by hand. Old records
+    without a source count as by hand, so they never block the schedule."""
     today = dt.date.today().isoformat()
     n = 0
     for f in os.listdir(d["posted"]):
         if f.endswith(".json"):
             try:
-                if json.load(open(os.path.join(d["posted"], f))).get("posted_at", "")[:10] == today:
+                r = json.load(open(os.path.join(d["posted"], f)))
+                if r.get("posted_at", "")[:10] == today and r.get("media_id") and \
+                        (source is None or r.get("source", "manual") == source):
                     n += 1
             except Exception:
                 pass
     return n
+
+
+def ig_quota(cfg):
+    """(used, total) of Instagram's own 24-hour publishing limit, or None if it can't be read."""
+    try:
+        j = graph(cfg, "GET", f"{cfg['IG_USER_ID']}/content_publishing_limit", {"fields": "config,quota_usage"})
+        x = (j.get("data") or [{}])[0]
+        return int(x.get("quota_usage", 0)), int((x.get("config") or {}).get("quota_total", 100))
+    except Exception:
+        return None
 
 
 # ---------------------------------------------------------------- ffmpeg helpers
@@ -1678,8 +1696,12 @@ def cmd_post_next(cfg, d):
         if is_paused(d):
             return
         limit = int(cfg["POSTS_PER_DAY"])
-        if posted_today(d) >= limit:
-            log(d, f"Daily limit of {limit} reached; nothing posted."); return
+        if SCHEDULED and posted_today(d, "schedule") >= limit:
+            log(d, f"Scheduled limit of {limit} Reels reached today "
+                   f"({posted_today(d, 'manual')} more posted by hand don't count); nothing posted."); return
+        qu = ig_quota(cfg)
+        if qu and qu[0] >= qu[1]:
+            log(d, f"Instagram's own limit is used up ({qu[0]}/{qu[1]} posts in 24 h); nothing posted."); return
         q = queue(cfg, d)
         if not q:
             log(d, "Queue empty: no rally clips in inprogress."); return
@@ -1713,7 +1735,8 @@ def cmd_post_next(cfg, d):
         shutil.copy(meta["cover"], os.path.join(d["posted"], base + "_cover.jpg"))
         rec = {k: meta[k] for k in ("clip", "title", "caption", "ai_art", "duration")}
         rec["story_id"] = meta.get("story_id")
-        rec.update(media_id=mid, permalink=link, posted_at=dt.datetime.now().isoformat(timespec="seconds"))
+        rec.update(media_id=mid, permalink=link, posted_at=dt.datetime.now().isoformat(timespec="seconds"),
+                   source="schedule" if SCHEDULED else "manual")
         json.dump(rec, open(os.path.join(d["posted"], base + ".json"), "w"), indent=2)
         shutil.rmtree(os.path.join(d["work"], base), ignore_errors=True)
         log(d, f"   Posted: {link or mid}  -> moved to posted/")
@@ -1765,7 +1788,11 @@ def cmd_status(cfg, d):
             m = {}
         st = "up" if m.get("story_ids") else "none" if m.get("story_none") else "-"
         print(f"    {os.path.basename(p):40s} Story: {st}")
-    print(f"Posted today: {posted_today(d)} / {cfg['POSTS_PER_DAY']}")
+    print(f"Reels today:  {posted_today(d, 'schedule')} / {cfg['POSTS_PER_DAY']} scheduled, "
+          f"{posted_today(d, 'manual')} by hand (by hand doesn't use up scheduled slots)")
+    qu = ig_quota(cfg)
+    if qu:
+        print(f"Instagram limit: {qu[0]} / {qu[1]} posts in the last 24 h")
     sk = skipped(d)
     if sk and cfg.get("REEL_NEED_PLAY", "0") == "1":
         print(f"Skipped (no real play): {len(sk)}  - list in {os.path.join(d['work'], 'skipped.json')}")
@@ -2494,7 +2521,7 @@ def cmd_post_status(cfg, d):
     if is_paused(d):
         return
     limit = int(cfg["POSTS_PER_DAY"])
-    if posted_today(d) + pending_reel_stories(cfg, d) >= limit and "--again" not in sys.argv:
+    if SCHEDULED and posted_today(d, "schedule") + pending_reel_stories(cfg, d) >= limit and "--again" not in sys.argv:
         log(d, f"Today's {limit} Reels already have their Stories; no Reel Story."); return
     if not queue(cfg, d):
         log(d, "Queue empty: no rally clips in inprogress."); return
