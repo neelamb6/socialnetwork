@@ -381,8 +381,11 @@ def progress():
         out.append({"name": "Shorts today", "value": f"{yt.today_count(h, 'shorts')} / {ycfg['YT_SHORTS_PER_DAY']}",
                     "note": "YouTube"})
         out.append({"name": "YouTube videos today", "value": str(yt.today_count(h, "videos")), "note": "full games"})
-    except Exception as e:
-        out.append({"name": "YouTube", "value": "?", "note": str(e)[:120]})
+        st = yt.sign_in_state(ycfg)
+        out.insert(len(out) - 2, {"name": "YouTube sign-in", "value": st["text"], "note": st["note"],
+                                  "warn": not st["ok"] or st["text"] != "ok"})
+    except BaseException as e:          # yt_posts may sys.exit (missing client_secret.json)
+        out.append({"name": "YouTube", "value": "?", "note": str(e), "warn": True})
     return out
 
 
@@ -439,6 +442,13 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8">
  <button class="btn" onclick="savePw()">Continue</button></div>
 <div id="ctl" style="display:none">
  <div id="groups"></div>
+ <div class="card"><h2>YouTube sign-in</h2>
+  <div class="meta">Google ends the sign-in every 7 days while the app is in Testing. Sign in again here, no SSH needed.</div>
+  <button class="btn alt" onclick="ytLink()">1. Open Google sign-in</button>
+  <div class="meta" style="margin-top:8px">2. Press Allow. The page then shows "can't connect" on 127.0.0.1, which is expected.
+   Copy the whole address from the address bar and paste it here:</div>
+  <input id="ytcode" placeholder="http://127.0.0.1:8765/?code=..." style="width:100%;padding:12px;font-size:15px;border:1px solid #ccd;border-radius:8px;box-sizing:border-box;margin-top:6px">
+  <button class="btn" onclick="ytCode()">3. Finish sign-in</button><div class="meta" id="ytmsg" style="margin-top:6px"></div></div>
  <div class="card" id="jobcard" style="display:none"><h2 id="jobtitle">Output</h2>
   <div><span class="pill" id="jobst"></span> <span class="meta" id="jobmeta"></span></div>
   <pre id="jobout"></pre><div class="media" id="jobmedia"></div></div>
@@ -533,6 +543,12 @@ async function watch(id){
       :`<div><a href="${u}" target="_blank"><img src="${u}" loading="lazy"></a>${del}</div>`; }).join('');
   if(j.status=='running') jobTimer=setTimeout(()=>watch(id),2000); else loadJobs();
 }
+async function ytLink(){ const r=await fetch('/api/yt-link',H()); if(!r.ok){alert(await r.text());return}
+  window.open((await r.json()).url,'_blank'); }
+async function ytCode(){ const v=$('ytcode').value.trim(); if(!v){alert('Paste the address first');return}
+  $('ytmsg').textContent='Signing in...';
+  const r=await fetch('/api/yt-code',{method:'POST',headers:{'X-Password':pw},body:v});
+  $('ytmsg').textContent=await r.text(); $('ytmsg').className='meta '+(r.ok?'ok':'err'); if(r.ok)$('ytcode').value=''; }
 async function delPhoto(f,b){ if(!confirm('Remove this photo from the carousel?'))return;
   const r=await fetch('/api/delete?path='+encodeURIComponent(f),{method:'POST',headers:{'X-Password':pw}});
   if(r.ok)b.parentNode.remove(); else alert(await r.text()); }
@@ -665,6 +681,12 @@ class H(BaseHTTPRequestHandler):
         if path.startswith("/out/"):
             fp = self._outpath(path[5:])
             return self._file(fp, os.path.basename(fp), inline=True) if fp else self._send(404, "not found")
+        if path == "/api/yt-link":
+            import yt_posts as yt
+            try:
+                return self._json({"url": yt.auth_link(yt.load_cfg())})
+            except BaseException as e:
+                return self._send(500, f"YouTube sign-in link failed: {e}")
         if path == "/download-all":
             return self._zip()
         self._send(404, "not found")
@@ -687,6 +709,16 @@ class H(BaseHTTPRequestHandler):
                 return self._send(400, "unknown action")
             self.log_message("button: %s", q["action"])
             return self._json({"id": start_job(q["action"])})
+        if path == "/api/yt-code":
+            import yt_posts as yt
+            pasted = self.rfile.read(int(self.headers.get("Content-Length", 0) or 0)).decode(errors="ignore")
+            try:
+                ycfg = yt.load_cfg()
+                names = yt.finish_auth(ycfg, pasted)
+                yt.log(yt.dirs(ycfg), f"YouTube signed in from the phone page. Channel: {', '.join(names) or '(none)'}")
+                return self._send(200, "Signed in. Channel: " + (", ".join(names) or "(no channel found on this account)"))
+            except BaseException as e:
+                return self._send(400, f"Sign-in failed: {e}")
         if path == "/api/delete":                      # only carousel photos you don't want posted
             fp = self._outpath(q.get("path", ""))
             if not fp or os.sep + "_carousel" + os.sep not in fp:

@@ -15,6 +15,8 @@ Commands
   python3 yt_posts.py preview-short        make the vertical Short for the next clip (no upload)
   python3 yt_posts.py post-short           upload the next rally clip as a Short
   python3 yt_posts.py post-video           upload the next full video from inputs
+  python3 yt_posts.py auth-link / auth-code '<url>'   sign in from any browser (no SSH tunnel)
+  python3 yt_posts.py check-token          daily: warn in errors.log before the 7-day expiry
   python3 yt_posts.py status               what is queued / already on YouTube
   python3 yt_posts.py install-schedule     daily schedule (macOS launchd, or prints a cron line on Linux)
   python3 yt_posts.py remove-schedule
@@ -46,6 +48,7 @@ DEFAULTS = {
     "YT_CHANNEL_TAGS": "volleyball,beach volleyball,sand volleyball,volleyball rally,volleyball highlights",
     "YT_INCLUDE_HIGHLIGHT_REELS": "0",
     "YT_MAX_SHORT_SECONDS": "180",
+    "YT_TOKEN_DAYS": "7",              # 7 while the Google OAuth app is in Testing; set 0 after "Publish app"
     "YT_THUMBNAIL": "1",               # custom thumbnail for full videos (channel must be phone-verified)
 }
 
@@ -160,38 +163,109 @@ def cmd_auth(cfg):
     srv.server_close()
     if "code" not in got:
         sys.exit(f"Sign-in did not finish: {got.get('error', 'timed out')}")
-    tok = _post_form(c["token_uri"], {"code": got["code"], "client_id": c["client_id"],
-                                       "client_secret": c["client_secret"], "redirect_uri": redirect,
-                                       "grant_type": "authorization_code"})
-    tok["expires_at"] = time.time() + tok.get("expires_in", 3600) - 60
-    json.dump(tok, open(TOKEN_FILE, "w"))
-    try:
-        os.chmod(TOKEN_FILE, 0o600)
-    except OSError:
-        pass
-    ch = api(cfg, "GET", "channels", {"part": "snippet", "mine": "true"})
-    names = [i["snippet"]["title"] for i in ch.get("items", [])]
+    names = finish_auth(cfg, redirect + "/?code=" + urllib.parse.quote(got["code"]))
     print(f"Signed in. Channel: {', '.join(names) or '(no channel found on this account)'}")
 
 
-def access_token(cfg):
-    if not os.path.exists(TOKEN_FILE):
-        sys.exit("Not signed in yet. Run:  python3 yt_posts.py auth")
-    tok = json.load(open(TOKEN_FILE))
-    if time.time() < tok.get("expires_at", 0):
-        return tok["access_token"]
+class SignInError(RuntimeError):
+    pass
+
+
+TOKEN_DAYS = 7          # Google limit while the OAuth app is in "Testing"; 0 once it is "In production"
+
+
+def _token_days(cfg):
+    try:
+        return int(cfg.get("YT_TOKEN_DAYS", TOKEN_DAYS))
+    except ValueError:
+        return TOKEN_DAYS
+
+
+def _refresh(cfg, tok):
     c = client(cfg)
     try:
         new = _post_form(c["token_uri"], {"refresh_token": tok["refresh_token"], "client_id": c["client_id"],
                                            "client_secret": c["client_secret"], "grant_type": "refresh_token"})
     except RuntimeError as e:
         if "invalid_grant" in str(e):
-            sys.exit("Google sign-in expired. Run:  python3 yt_posts.py auth\n"
-                     "(Tip: set the OAuth app to 'In production' so it stops expiring every 7 days.)")
+            raise SignInError(f"Google sign-in expired (signed in {tok.get('signed_in_at', 'unknown')}). "
+                              "Sign in again: phone page > Controls > YouTube sign-in, or ./dock yt-auth. "
+                              "Google reply: " + str(e))
         raise
     tok.update(new); tok["expires_at"] = time.time() + new.get("expires_in", 3600) - 60
+    tok["refreshed_at"] = f"{dt.datetime.now():%Y-%m-%d %H:%M}"
     json.dump(tok, open(TOKEN_FILE, "w"))
-    return tok["access_token"]
+    return tok
+
+
+def access_token(cfg):
+    if not os.path.exists(TOKEN_FILE):
+        raise SignInError("Not signed in to YouTube yet. Phone page > Controls > YouTube sign-in, or ./dock yt-auth")
+    tok = json.load(open(TOKEN_FILE))
+    if time.time() < tok.get("expires_at", 0):
+        return tok["access_token"]
+    return _refresh(cfg, tok)["access_token"]
+
+
+def sign_in_state(cfg, check=True):
+    """{"ok": bool, "text": short status, "note": details, "days_left": float|None}"""
+    if not os.path.exists(TOKEN_FILE):
+        return {"ok": False, "text": "not signed in", "note": "Controls > YouTube sign-in", "days_left": None}
+    tok = json.load(open(TOKEN_FILE))
+    since = tok.get("signed_in_at") or dt.datetime.fromtimestamp(os.path.getmtime(TOKEN_FILE)).strftime("%Y-%m-%d %H:%M")
+    days, left = _token_days(cfg), None
+    if days:
+        try:
+            left = days - (time.time() - dt.datetime.strptime(since, "%Y-%m-%d %H:%M").timestamp()) / 86400
+        except ValueError:
+            pass
+    if check:
+        try:
+            if time.time() >= tok.get("expires_at", 0):
+                _refresh(cfg, tok)
+        except SignInError as e:
+            return {"ok": False, "text": "EXPIRED", "note": str(e), "days_left": 0}
+        except Exception as e:
+            return {"ok": False, "text": "error", "note": f"could not reach Google: {e}", "days_left": left}
+    note = f"signed in {since}"
+    if left is not None:
+        note += (f", Google ends it in about {left:.1f} days (app in Testing mode)" if left > 0
+                 else ", past Google's 7-day limit, sign in again")
+    return {"ok": left is None or left > 0, "text": "ok" if (left is None or left > 1) else "expires soon",
+            "note": note, "days_left": left}
+
+
+def auth_link(cfg, port=8765):
+    c = client(cfg)
+    return "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode({
+        "client_id": c["client_id"], "redirect_uri": f"http://127.0.0.1:{port}", "response_type": "code",
+        "scope": SCOPES, "access_type": "offline", "prompt": "consent"})
+
+
+def finish_auth(cfg, pasted, port=8765):
+    """pasted = the whole address Google sent the browser to (http://127.0.0.1:8765/?code=...) or the code."""
+    pasted = pasted.strip()
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(pasted).query) if "://" in pasted or "?" in pasted else {}
+    if q.get("error"):
+        raise SignInError("Google said: " + q["error"][0])
+    code = (q.get("code") or [pasted])[0]
+    m = re.match(r"https?://127\.0\.0\.1:(\d+)", pasted)
+    redirect = f"http://127.0.0.1:{m[1] if m else port}"
+    c = client(cfg)
+    tok = _post_form(c["token_uri"], {"code": code, "client_id": c["client_id"], "client_secret": c["client_secret"],
+                                       "redirect_uri": redirect, "grant_type": "authorization_code"})
+    if "refresh_token" not in tok:
+        raise SignInError("Google did not return a refresh token. Remove the app at myaccount.google.com/permissions "
+                          "and sign in again.")
+    tok["expires_at"] = time.time() + tok.get("expires_in", 3600) - 60
+    tok["signed_in_at"] = f"{dt.datetime.now():%Y-%m-%d %H:%M}"
+    json.dump(tok, open(TOKEN_FILE, "w"))
+    try:
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+    ch = api(cfg, "GET", "channels", {"part": "snippet", "mine": "true"})
+    return [i["snippet"]["title"] for i in ch.get("items", [])]
 
 
 def api(cfg, method, path, params=None, body=None):
@@ -387,7 +461,17 @@ def cmd_preview_short(cfg, d):
     print(f"Short ready: {out}")
 
 
+def _need_sign_in(cfg, d):
+    try:
+        access_token(cfg)
+    except Exception as e:
+        log(d, f"YouTube SKIPPED, sign-in problem: {e}")
+        ig.logutil.error(d["logs"], "youtube sign-in", e)
+        sys.exit(1)
+
+
 def cmd_post_short(cfg, d):
+    _need_sign_in(cfg, d)
     h = history(d)
     lim = int(cfg["YT_SHORTS_PER_DAY"])
     if today_count(h, "shorts") >= lim:
@@ -418,6 +502,7 @@ def cmd_post_short(cfg, d):
 
 
 def cmd_post_video(cfg, d):
+    _need_sign_in(cfg, d)
     h = history(d)
     lim = int(cfg["YT_VIDEOS_PER_DAY"])
     if today_count(h, "videos") >= lim:
@@ -460,15 +545,60 @@ def cmd_post_video(cfg, d):
             log(d, f"   (thumbnail skipped: {e}. Custom thumbnails need a phone-verified channel.)")
 
 
+def _last(h, kind):
+    v = sorted(h[kind].items(), key=lambda kv: kv[1].get("posted_at", ""))
+    if not v:
+        return "none yet"
+    k, x = v[-1]
+    url = x.get("url") or ""
+    return f"{os.path.basename(k)}  at {x.get('posted_at', '?')}  {url}"
+
+
 def cmd_status(cfg, d):
     h = history(d)
-    print(f"Inputs folder:   {d['inputs']}")
-    print(f"Signed in:       {'yes' if os.path.exists(TOKEN_FILE) else 'no (run: python3 yt_posts.py auth)'}")
+    st = sign_in_state(cfg)
+    print(f"Sign-in:         {st['text']}  ({st['note']})")
     print(f"Privacy:         {cfg['YT_PRIVACY']}")
-    print(f"Shorts queued:   {len(clip_queue(cfg, d, h))}   posted: {len(h['shorts'])}   today: "
+    print(f"Inputs folder:   {d['inputs']}")
+    sq, vq = clip_queue(cfg, d, h), video_queue(cfg, d, h)
+    print(f"Shorts queued:   {len(sq)}   posted: {len(h['shorts'])}   today: "
           f"{today_count(h, 'shorts')}/{cfg['YT_SHORTS_PER_DAY']}")
-    print(f"Videos queued:   {len(video_queue(cfg, d, h))}   posted: {len(h['videos'])}   today: "
+    print(f"  next Short:    {os.path.basename(sq[0]) if sq else '-'}")
+    print(f"  last Short:    {_last(h, 'shorts')}")
+    print(f"Videos queued:   {len(vq)}   posted: {len(h['videos'])}   today: "
           f"{today_count(h, 'videos')}/{cfg['YT_VIDEOS_PER_DAY']}")
+    print(f"  next video:    {os.path.basename(vq[0]) if vq else '-'}")
+    print(f"  last video:    {_last(h, 'videos')}")
+    lf = os.path.join(d["logs"], "youtube.log")
+    if os.path.exists(lf):
+        lines = open(lf, errors="ignore").read().splitlines()
+        bad = [l for l in lines if "FAILED" in l or "expired" in l.lower() or "error" in l.lower()]
+        print(f"Last problem:    {bad[-1] if bad else 'none'}")
+        print("Recent log:")
+        for l in lines[-8:]:
+            print("   " + l)
+
+
+def cmd_check_token(cfg, d):
+    st = sign_in_state(cfg)
+    log(d, f"YouTube sign-in: {st['text']} ({st['note']})")
+    if not st["ok"] or st["text"] == "expires soon":
+        ig.logutil.error(d["logs"], "youtube sign-in", st["note"])
+
+
+def cmd_auth_link(cfg, d):
+    print("1. Open this link and sign in with the Google account that owns the channel:\n")
+    print(auth_link(cfg))
+    print("\n2. After you press Allow, the browser shows 'can't connect' on 127.0.0.1. That's expected.")
+    print("   Copy the whole address from the address bar, then run:")
+    print("   python3 yt_posts.py auth-code '<pasted address>'   (or paste it on the phone page)")
+
+
+def cmd_auth_code(cfg, d):
+    if len(sys.argv) < 3:
+        sys.exit("usage: yt_posts.py auth-code '<address Google sent you to>'")
+    names = finish_auth(cfg, sys.argv[2])
+    log(d, f"YouTube signed in. Channel: {', '.join(names) or '(none found)'}")
 
 
 def cmd_install(cfg):
@@ -534,7 +664,8 @@ def main():
         return cmd_remove()
     d = dirs(cfg)
     {"post-short": cmd_post_short, "post-video": cmd_post_video, "preview-short": cmd_preview_short,
-     "status": cmd_status, "scheduled": cmd_scheduled}.get(cmd, lambda c, d: print(__doc__))(cfg, d)
+     "status": cmd_status, "scheduled": cmd_scheduled, "check-token": cmd_check_token,
+     "auth-link": cmd_auth_link, "auth-code": cmd_auth_code}.get(cmd, lambda c, d: print(__doc__))(cfg, d)
 
 
 if __name__ == "__main__":

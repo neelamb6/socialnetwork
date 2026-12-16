@@ -15,6 +15,7 @@ K=/app/artifacts/volleyball/outputs/.locks
 55 6,8,12 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-status >> $L/ig_reels.log 2>&1
 # Instagram token: renew it (Instagram Login) or warn 10 days before it runs out
 45 4 * * * python3 $SN/ig_reels.py check-token >> $L/ig_reels.log 2>&1
+50 4 * * * python3 $SN/yt_posts.py check-token >> $L/youtube.log 2>&1
 # Instagram Reels: 10 a day at peak Instagram hours (morning, lunch, and the 5:30-9:30 PM evening peak)
 # 7:30, 9:00, 11:00, 12:30, 3:00, 5:30, 6:30, 7:30, 8:30, 9:30 PM
 30 7,12,17,18,19,20,21 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-next >> $L/ig_reels.log 2>&1

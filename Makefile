@@ -34,7 +34,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
         ig-status ig-preview ig-reel ig-stories ig-stories-again \
         ig-carousel-preview ig-carousel ig-animated anim anim-status ig-token ig-token-check ig-link-test ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
-        yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
+        yt-auth yt-auth-ssh yt-auth-link yt-auth-code yt-token-check yt-status yt-short-preview yt-short yt-video \
         cron-show cron-install cron-remove update day day-story day-story-preview day-story-scheduled day-status upload-server \
         docker-build docker-up docker-down docker-restart docker-logs docker-ps docker-check
 
@@ -174,8 +174,17 @@ yt-auth: ## sign in to Google (needs a browser on this machine)
 yt-auth-ssh: ## sign in from a server: first run  ssh -L 8765:127.0.0.1:8765 <server>
 	YT_AUTH_PORT=8765 $(YT) auth
 
-yt-status: ## YouTube queue and uploads today
+yt-status: ## YouTube sign-in, queue, last uploads, recent log
 	$(YT) status
+
+yt-auth-link: ## sign in from any browser: prints a link, then  make yt-auth-code URL='<address>'
+	$(YT) auth-link
+
+yt-auth-code:
+	$(YT) auth-code "$(URL)"
+
+yt-token-check: ## warn in errors.log if the Google sign-in is expired or about to expire
+	$(YT) check-token
 
 yt-short-preview: ## make the vertical Short for the next clip (no upload)
 	$(YT) preview-short
