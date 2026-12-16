@@ -32,7 +32,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
 .PHONY: help setup setup-pose check status queue logs \
         detect detect-force detect-one detect-list \
         ig-status ig-preview ig-reel ig-stories ig-stories-again \
-        ig-carousel-preview ig-carousel ig-animated anim anim-status ig-token ig-token-check ig-resume \
+        ig-carousel-preview ig-carousel ig-animated anim anim-status ig-token ig-token-check ig-link-test ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-status yt-short-preview yt-short yt-video \
         cron-show cron-install cron-remove update day day-story day-story-preview day-story-scheduled day-status upload-server \
@@ -146,6 +146,9 @@ ig-token: ## paste a new Instagram token: made long-lived / Page token, saved, p
 
 ig-token-check: ## token expiry (renews Instagram Login tokens)
 	$(IG) check-token
+
+ig-link-test: ## check Instagram can download files from this server (Cloudflare link + backup)
+	$(IG) link-test
 
 ig-resume: ## clear the pause after fixing a token/blocked error
 	rm -f $(OUTPUTS)/.ig_work/.paused $(OUTPUTS)/.ig_work/.backoff && echo "Instagram posting resumed"

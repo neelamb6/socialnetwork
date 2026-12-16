@@ -80,6 +80,7 @@ DEFAULTS = {
     "CLIP_PATTERN": "_rally_",          # only files containing this are posted
     "INCLUDE_HIGHLIGHT_REELS": "0",
     "SHARE_TO_FEED": "1",
+    "MEDIA_HOST": "auto",      # auto = Cloudflare temporary link, backup (litterbox, 1 h) if it fails; tunnel; litterbox
     "GEMINI_IMAGE_MODEL": "gemini-3.1-flash-lite-image",
     "GEMINI_TEXT_MODEL": "gemini-3.5-flash-lite",
     "HASHTAGS": "#volleyball #beachvolleyball #rally #sandvolleyball #volleyballlife",
@@ -1088,13 +1089,20 @@ def publish_story(cfg, story_path):
     """Publish a video Story. Uses the temporary link (Instagram login) or direct upload."""
     folder = os.path.dirname(story_path)
     if "graph.instagram.com" in cfg["GRAPH_HOST"]:
-        tun = _Tunnel(folder)
-        try:
-            c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media",
-                      {"media_type": "STORIES", "video_url": f"{tun.url}/{os.path.basename(story_path)}"})
-            return wait_and_publish(cfg, c["id"], on_finished=tun.close)
-        finally:
-            tun.close()
+        name = os.path.basename(story_path)
+        for backup in (False, True):
+            tun = public_host(cfg, folder, [name], avoid_tunnel=backup)
+            try:
+                c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media",
+                          {"media_type": "STORIES", "video_url": tun.link(name)})
+                return wait_and_publish(cfg, c["id"], on_finished=tun.close)
+            except RuntimeError as e:
+                if backup or isinstance(tun, _Litter) or tun.served["hits"] or "processing failed" not in str(e) \
+                        or cfg.get("MEDIA_HOST", "auto") != "auto":
+                    raise
+                print("   Instagram never downloaded the Story from the temporary link; trying the backup link")
+            finally:
+                tun.close()
     c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {"media_type": "STORIES", "upload_type": "resumable"})
     cid = c["id"]
     uri = c.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{cfg['GRAPH_VERSION']}/{cid}"
@@ -1132,6 +1140,14 @@ def _rate_limited(err):
     return (m and int(m.group(1)) in RATE_CODES) or "request limit" in t.lower() or "rate limit" in t.lower()
 
 
+def _media_error(err):
+    """Instagram could not fetch/process the file (bad link or file), not an access problem."""
+    t = str(err).replace(" ", "")
+    return any(x in t for x in ('"code":9004', '"error_subcode":2207052', '"error_subcode":2207026',
+                                 '"error_subcode":2207003', "processingfailed", "neverdownloaded", "LinkError",
+                                 "temporarylink", "backuplink"))
+
+
 def on_fail(d, err):
     """after a failed post: rate limit -> wait ~1 h and retry by itself; access denied -> pause."""
     if _rate_limited(err):
@@ -1139,6 +1155,9 @@ def on_fail(d, err):
         open(os.path.join(d["work"], ".backoff"), "w").write(str(int(until)))
         log(d, f"   Instagram rate limit: nothing lost, will try again after "
                f"{time.strftime('%H:%M', time.localtime(until))}.")
+    elif _media_error(err):
+        log(d, "   Instagram could not download or process this file; posting is NOT paused. "
+               "The next slot tries again (after 3 failures the clip goes to the back of the queue).")
     elif "OAuthException" in str(err) or "blocked" in str(err).lower():
         open(os.path.join(d["work"], ".paused"), "w").write(str(err))
         if '"code":190' in str(err).replace(" ", "") or "expired" in str(err).lower():
@@ -1152,6 +1171,8 @@ def is_paused(d):
     pp, bp = os.path.join(d["work"], ".paused"), os.path.join(d["work"], ".backoff")
     if os.path.exists(pp) and _rate_limited(open(pp).read()):
         os.remove(pp)                             # old versions paused on rate limits: undo that
+    if os.path.exists(pp) and _media_error(open(pp).read()):
+        os.remove(pp)                             # ...and on photo download errors: undo that too
     if os.path.exists(pp):
         why = open(pp).read()
         if '"code":190' in why.replace(" ", "") or "expired" in why.lower():
@@ -1219,12 +1240,65 @@ def publish_resumable(cfg, meta):
     return wait_and_publish(cfg, cid)
 
 
+class LinkError(RuntimeError):
+    """The public link for Instagram could not be made or opened."""
+
+
+class _Litter:
+    """Backup public link: the files are put on litterbox.catbox.moe for 1 hour (free, no account).
+    Used when the Cloudflare link fails. Only the files Instagram needs are sent."""
+    API = "https://litterbox.catbox.moe/resources/internals/api.php"
+
+    def __init__(self, folder, names):
+        import uuid
+        self.kind, self.urls, self.served = "backup link (litterbox)", {}, {"bytes": 0, "hits": 1}
+        for n in names:
+            fp = os.path.join(folder, n)
+            b = uuid.uuid4().hex
+            head = "".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                           for k, v in (("reqtype", "fileupload"), ("time", "1h"))).encode()
+            head += (f'--{b}\r\nContent-Disposition: form-data; name="fileToUpload"; filename="{n}"\r\n'
+                     "Content-Type: application/octet-stream\r\n\r\n").encode()
+            body = head + open(fp, "rb").read() + f"\r\n--{b}--\r\n".encode()
+            req = urllib.request.Request(self.API, data=body, method="POST", headers={
+                "Content-Type": f"multipart/form-data; boundary={b}", "User-Agent": "Mozilla/5.0"})
+            try:
+                with urllib.request.urlopen(req, context=SSL_CTX, timeout=600) as r:
+                    url = r.read().decode().strip()
+            except Exception as e:
+                raise LinkError(f"backup link failed: {e}")
+            if not url.startswith("https://"):
+                raise LinkError(f"backup link failed: {url[:120]}")
+            self.urls[n] = url
+
+    def link(self, name):
+        return self.urls[name]
+
+    def close(self):
+        pass
+
+
+def public_host(cfg, folder, names, avoid_tunnel=False):
+    """A public link for the files Instagram must download. MEDIA_HOST: auto (Cloudflare link,
+    then the backup when it fails), tunnel, or litterbox."""
+    mode = cfg.get("MEDIA_HOST", "auto")
+    if mode != "litterbox" and not avoid_tunnel:
+        try:
+            return _Tunnel(folder)
+        except RuntimeError as e:
+            if mode == "tunnel":
+                raise
+            print(f"   temporary link failed ({e}); using the backup link")
+    return _Litter(folder, names)
+
+
 class _Tunnel:
     """Serve one folder on a temporary public HTTPS link (Cloudflare quick tunnel,
     no account needed). Only lives for the few minutes Instagram needs to fetch."""
 
     def __init__(self, folder):
         import http.server, threading, functools, socket
+        self.folder = folder
         exe = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
         if not os.path.exists(exe):
             raise RuntimeError("cloudflared not installed. Mac: brew install cloudflared | Ubuntu: see README")
@@ -1296,6 +1370,31 @@ class _Tunnel:
             self.close()
             raise RuntimeError(f"could not start temporary link (cloudflared: {why})")
         time.sleep(8)  # let the public hostname propagate before Instagram fetches
+        self.kind = "temporary link"
+        if not self._reachable():
+            self.close()
+            raise LinkError("the temporary link was made but can't be opened from the internet")
+
+    def link(self, name):
+        return f"{self.url}/{name}"
+
+    def _reachable(self):
+        """Fetch a tiny file through the public link, like Instagram will (up to ~60 s)."""
+        probe = os.path.join(self.folder, ".linkcheck.txt")
+        open(probe, "w").write("ok")
+        try:
+            for i in range(12):
+                try:
+                    req = urllib.request.Request(f"{self.url}/.linkcheck.txt", headers={"User-Agent": "facebookexternalhit/1.1"})
+                    with urllib.request.urlopen(req, context=SSL_CTX, timeout=15) as r:
+                        if r.status == 200 and r.read(2) == b"ok":
+                            return True
+                except Exception:
+                    pass
+                time.sleep(5)
+            return False
+        finally:
+            os.path.exists(probe) and os.remove(probe)
 
     def _start(self, exe, port):
         self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
@@ -1341,11 +1440,15 @@ class _Tunnel:
 
 
 def publish_via_tunnel(cfg, meta):
-    last = None
+    last, backup = None, False
     for attempt in range(3):
         try:
-            return _publish_via_tunnel_once(cfg, meta)
+            return _publish_via_tunnel_once(cfg, meta, backup)
         except RuntimeError as e:
+            if "never downloaded" in str(e) and not backup and cfg.get("MEDIA_HOST", "auto") == "auto":
+                backup = True
+                print("   Instagram never downloaded from the temporary link; trying the backup link")
+                continue
             last = e
             msg = str(e)
             # token/permission/blocked errors: retrying makes things worse
@@ -1359,12 +1462,12 @@ def publish_via_tunnel(cfg, meta):
     raise last
 
 
-def _publish_via_tunnel_once(cfg, meta):
+def _publish_via_tunnel_once(cfg, meta, backup=False):
     folder = os.path.dirname(meta["reel"])
-    tun = _Tunnel(folder)
+    tun = public_host(cfg, folder, ["reel.mp4", "cover.jpg"], avoid_tunnel=backup)
     try:
         c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
-            "media_type": "REELS", "video_url": f"{tun.url}/reel.mp4", "cover_url": f"{tun.url}/cover.jpg",
+            "media_type": "REELS", "video_url": tun.link("reel.mp4"), "cover_url": tun.link("cover.jpg"),
             "caption": meta["caption"], "share_to_feed": "true" if cfg["SHARE_TO_FEED"] == "1" else "false"})
         try:
             return wait_and_publish(cfg, c["id"], on_finished=tun.close)
@@ -1372,7 +1475,9 @@ def _publish_via_tunnel_once(cfg, meta):
             if "processing failed" in str(e) or "timed out" in str(e):
                 size = os.path.getsize(meta["reel"])
                 got = tun.served["bytes"]
-                hint = ("Instagram never downloaded the video: link problem"
+                hint = (f"Instagram could not process the video from the {tun.kind}"
+                        if isinstance(tun, _Litter) else
+                        "Instagram never downloaded the video: link problem"
                         if not tun.served["hits"] else
                         f"Instagram downloaded {got / 1e6:.0f} of {size / 1e6:.0f} MB"
                         + (": file problem" if got >= size else ": download broke off"))
@@ -1446,11 +1551,29 @@ def reel_stories_today(d):
     return sum(1 for t in h.get("reel_stories", []) if t[:10] == today)
 
 
+def cmd_link_test(cfg, d):
+    """Check that a file can be opened from the internet the way Instagram opens it."""
+    import tempfile
+    folder = tempfile.mkdtemp()
+    open(os.path.join(folder, "test.txt"), "w").write("volleyball link test")
+    for name, backup in (("Cloudflare temporary link", False), ("backup link (litterbox)", True)):
+        try:
+            h = _Tunnel(folder) if not backup else _Litter(folder, ["test.txt"])
+            req = urllib.request.Request(h.link("test.txt"), headers={"User-Agent": "facebookexternalhit/1.1"})
+            ok = urllib.request.urlopen(req, context=SSL_CTX, timeout=30).read() == b"volleyball link test"
+            print(f"{name}: {'WORKS' if ok else 'wrong content'}  {h.link('test.txt')}")
+            h.close()
+        except Exception as e:
+            print(f"{name}: FAILED - {e}")
+    print("If the Cloudflare link fails but the backup works, posting uses the backup automatically (MEDIA_HOST=auto).")
+
+
 def cmd_post_next(cfg, d):
     lock = os.path.join(d["work"], ".lock")
     if os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 3600:
         log(d, "Another post is in progress; skipping."); return
     open(lock, "w").close()
+    clip = None
     try:
         if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
             sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {CONFIG_FILE}")
@@ -1501,6 +1624,18 @@ def cmd_post_next(cfg, d):
     except Exception as e:
         log(d, f"   FAILED: {e}")
         on_fail(d, e)
+        try:
+            if _media_error(e) and clip and os.path.exists(clip):
+                fp = os.path.join(d["work"], "fails.json")
+                fails = json.load(open(fp)) if os.path.exists(fp) else {}
+                n = fails[os.path.basename(clip)] = fails.get(os.path.basename(clip), 0) + 1
+                if n >= 3:
+                    os.utime(clip)                       # newest file = back of the queue
+                    fails.pop(os.path.basename(clip))
+                    log(d, f"   {os.path.basename(clip)} failed 3 times: moved to the back of the queue")
+                json.dump(fails, open(fp, "w"))
+        except Exception:
+            pass
         sys.exit(1)
     finally:
         os.path.exists(lock) and os.remove(lock)
@@ -2135,15 +2270,26 @@ def cmd_post_carousel(cfg, d):
         log(d, "Need at least 2 new clips in inprogress for a photo post."); return
     log(d, f"Posting photo carousel ({len(meta['photos'])} photos)")
     try:
-        tun = _Tunnel(wd)
+        meta["photos"] = [p for p in meta["photos"] if os.path.exists(p["file"])]
+        if len(meta["photos"]) < 2:
+            raise RuntimeError("need at least 2 photos in the _carousel folder")
+        names = [os.path.basename(p["file"]) for p in meta["photos"]]
+        kids, backup = [], False
+        while True:
+            tun = public_host(cfg, wd, names, avoid_tunnel=backup)
+            try:
+                c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {"image_url": tun.link(names[0]), "is_carousel_item": "true"})
+                break
+            except RuntimeError as e:
+                tun.close()
+                if backup or isinstance(tun, _Litter) or "2207052" not in str(e) or cfg.get("MEDIA_HOST", "auto") != "auto":
+                    raise
+                backup = True
+                log(d, "   Instagram could not fetch the photos from the temporary link; trying the backup link")
         try:
-            kids = []
-            meta["photos"] = [p for p in meta["photos"] if os.path.exists(p["file"])]
-            if len(meta["photos"]) < 2:
-                raise RuntimeError("need at least 2 photos in the _carousel folder")
-            for p in meta["photos"]:
-                c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
-                    "image_url": f"{tun.url}/{os.path.basename(p['file'])}", "is_carousel_item": "true"})
+            _wait_ready(cfg, c["id"]); kids.append(c["id"])
+            for n in names[1:]:
+                c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {"image_url": tun.link(n), "is_carousel_item": "true"})
                 _wait_ready(cfg, c["id"]); kids.append(c["id"])
             c = graph(cfg, "POST", f"{cfg['IG_USER_ID']}/media", {
                 "media_type": "CAROUSEL", "children": ",".join(kids), "caption": meta["caption"]})
@@ -2407,6 +2553,8 @@ def main():
         cmd_set_token(cfg, d, sys.stdin.readline() if sys.argv[2] == "-" else sys.argv[2])
     elif cmd == "check-token":
         cmd_check_token(cfg, d)
+    elif cmd == "link-test":
+        cmd_link_test(cfg, d)
     elif cmd == "post-animated":
         cmd_post_animated(cfg, d)
     elif cmd == "preview-carousel":
