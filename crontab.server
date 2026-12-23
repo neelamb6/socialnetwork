@@ -4,7 +4,7 @@ PATH=/usr/local/bin:/usr/bin:/bin:/home/samba/.local/bin
 # video to YouTube, rallies, then delete it from inputs/ (daily.py)
 */30 * * * * /usr/bin/flock -n /tmp/volley_detect.lock @PY@ @REPO@/daily.py process >> @LOGS@/daily_cron.log 2>&1
 # Game-day Stories that are ready but not up yet: all at once, 9 at most per game day
-10,40 7-22 * * * @PY@ @REPO@/daily.py post-story >> @LOGS@/daily_cron.log 2>&1
+10,40 * * * * @PY@ @REPO@/daily.py post-story >> @LOGS@/daily_cron.log 2>&1
 # Reel Stories: 2 h before each Reel, a Story of that Reel's best play (no play = no Story)
 0 6,9,12,15,18 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_reels.log 2>&1
 30 7,10,13,16,19 * * * @PY@ @REPO@/ig_reels.py post-status >> @LOGS@/ig_reels.log 2>&1

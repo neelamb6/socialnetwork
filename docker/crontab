@@ -9,8 +9,8 @@ L=/app/artifacts/volleyball/outputs/logs
 # Game day, every 30 min look at inputs/: best plays -> all game-day Stories at once -> full video
 # to YouTube -> rallies for Reels/Shorts -> delete the video from inputs/
 */30 * * * * python3 $SN/locks.py run detect --what "Game day" -- python3 $SN/daily.py process >> $L/daily_cron.log 2>&1
-# Game-day Stories that are ready but not up yet (finished at night, or a post failed): all at once
-10,40 7-22 * * * python3 $SN/daily.py post-story >> $L/daily_cron.log 2>&1
+# Game-day Stories that are ready but not up yet (a post failed, or a restart): all at once
+10,40 * * * * python3 $SN/daily.py post-story >> $L/daily_cron.log 2>&1
 # Reel Stories: ~2 h before each Reel (5 min early so they never collide), that Reel's best play
 25 5,10,15,16,17,18,19 * * * python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
 55 6,8,12 * * * python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1

@@ -168,7 +168,8 @@ Never commit them.
 2. Every 30 minutes `daily.py process` picks up finished uploads (any video in `inputs/` is that day's game) and
    does, in this order: best plays, all game-day Stories, full video to YouTube, rallies. Then it deletes the video
    from `inputs/`. The index is `outputs/.daily/index.json`; `make day-status` shows it and what is running now.
-3. Game-day Stories go up together, right after the plays are cut (between 7:00 and 23:00, `DAY_STORY_HOURS`).
+3. Game-day Stories go up together, right after the plays of every uploaded video are cut, at any hour
+   (`DAY_STORY_HOURS=7-23` would hold them overnight). Videos that arrive during the cutting are included.
    One per player (`play_groups.py`), never more than `DAY_STORY_MAX=9` per game day: players with the most similar
    outfits are joined first, then the best leftover plays share the last Story.
    Reel Stories are separate: 2 hours before each Reel, a Story of that Reel's best play (`ig_reels.py post-status`).

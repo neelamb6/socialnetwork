@@ -14,7 +14,7 @@ The image holds only the code and tools. Your videos and your secrets stay on th
 | When | What |
 |---|---|
 | Every 30 min | Game day, in this order: best plays cut, all game-day Stories posted at once, full video to YouTube, rallies cut for Reels/Shorts, video deleted from `inputs/` |
-| :10 and :40, 7:10-22:40 | Game-day Stories that are ready but not up yet (finished at night, or a post failed): all at once. At most 9 per game day |
+| :10 and :40 | Game-day Stories that are ready but not up yet (a post failed, or a restart): all at once. At most 9 per game day |
 | 2 h before each Reel, 6:00-19:30 | Reel Story: the best play of the Reel that is about to post (no smash, block, dive or dig = no Story) |
 | 10 a day, 8:00-21:30 | Instagram Reels (30 in 3 days) |
 | 10 a day, 8:15-21:45 | YouTube Shorts (30 in 3 days) |

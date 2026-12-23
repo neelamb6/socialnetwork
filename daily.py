@@ -8,6 +8,7 @@ An index (outputs/.daily/index.json) remembers every video and what has been don
   python3 daily.py process      # cron every 30 min (only one runs at a time)
       1. new videos in inputs/ (finished uploading) -> added to the index with today's date
       2. best plays cut    (best_plays.py -> outputs/plays/inprogress/)
+                           videos that arrive meanwhile are cut too, before any Story goes up
       3. game-day Stories  all of them, one right after the other (see post-story)
       4. full game video uploaded to YouTube (yt_posts.py post-video)
       5. rallies cut       (run_volley_highlights.sh -> outputs/inprogress/) for the Reels and Shorts
@@ -24,7 +25,7 @@ An index (outputs/.daily/index.json) remembers every video and what has been don
 Settings (ig_config.env or environment):
   DAY_STORY_MAX=9          most Stories per game day
   PLAYER_STORY_PLAYS=5     most plays in one Story (it stays under 60 s)
-  DAY_STORY_HOURS=7-23     Stories only go up between these hours; ready at night = posted at 7
+  DAY_STORY_HOURS=0-24     post right away at any hour; 7-23 = Stories ready at night wait until 7
   DAY_STORY_DAYS=3         keep retrying a game day's Stories for this many days
   DELETE_INPUTS=1          0 = keep the videos in inputs/ (they are still only processed once)
   MIN_RALLY=15             shortest rally to cut (seconds)
@@ -45,7 +46,7 @@ import ig_reels as ig  # noqa: E402
 import locks  # noqa: E402
 
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".mkv")
-DEFAULTS = {"DAY_STORY_MAX": "9", "PLAYER_STORY_PLAYS": "5", "DAY_STORY_HOURS": "7-23", "DAY_STORY_DAYS": "3",
+DEFAULTS = {"DAY_STORY_MAX": "9", "PLAYER_STORY_PLAYS": "5", "DAY_STORY_HOURS": "0-24", "DAY_STORY_DAYS": "3",
             "DELETE_INPUTS": "1", "MIN_RALLY": "15"}
 
 
@@ -140,6 +141,28 @@ def run(p, args, what):
 
 
 # ---------------------------------------------------------------- process
+def _inputs(p):
+    """(finished videos {name: size}, names still being uploaded)"""
+    done, busy = {}, []
+    for f in sorted(os.listdir(p["inputs"])):
+        part = f.startswith(".") and f.endswith(".part")          # written by the upload page
+        if not part and (f.startswith(".") or not f.lower().endswith(VIDEO_EXT)):
+            continue
+        try:
+            st = os.stat(os.path.join(p["inputs"], f))
+        except OSError:
+            continue
+        if time.time() - st.st_mtime < SETTLE:                    # still growing
+            busy.append(f[1:-5] if part else f)
+        elif not part:
+            done[f] = st.st_size
+    return done, busy
+
+
+SETTLE = 180
+UPLOAD_WAIT = 2 * 3600      # longest wait for uploads that started while plays were being cut
+
+
 def cmd_process(cfg):
     p, s = paths(cfg), settings(cfg)
     try:
@@ -148,35 +171,73 @@ def cmd_process(cfg):
         pass
     if not os.path.isdir(p["inputs"]):
         log(p, f"No inputs folder {p['inputs']}"); return
-    files = sorted(f for f in os.listdir(p["inputs"])
-                   if f.lower().endswith(VIDEO_EXT) and not f.startswith("."))
-    # 1. new videos: only once the upload has finished (file not growing for 3 min)
-    busy = [f for f in files if time.time() - os.path.getmtime(os.path.join(p["inputs"], f)) < 180]
+    # 1. new videos: only once every upload has finished (file not growing for 3 min)
+    sizes, busy = _inputs(p)
     if busy:
         log(p, f"Still uploading: {', '.join(busy)}; waiting for the next run."); return
-    sizes = {f: os.path.getsize(os.path.join(p["inputs"], f)) for f in files}
+    day = today()
 
     def add_new(idx):
         new = []
         for f, size in sizes.items():
             v = idx["videos"].get(f)
             if v is None or v.get("size") != size or v.get("deleted") not in (None, "kept"):
-                idx["videos"][f] = {"day": today(), "size": size, "added": dt.datetime.now().isoformat(timespec="seconds")}
+                idx["videos"][f] = {"day": day, "size": size, "added": dt.datetime.now().isoformat(timespec="seconds")}
                 new.append(f)
             idx["days"].setdefault(idx["videos"][f]["day"], {})
         return new
-    for f in update(p, add_new):
-        log(p, f"New video for {today()}: {f} ({sizes[f] / 1e9:.2f} GB)")
-    videos = load(p)["videos"]
-    todo = [f for f in files if not videos[f].get("deleted")]
+
+    def register():
+        for f in update(p, add_new):
+            log(p, f"New video for {day}: {f} ({sizes[f] / 1e9:.2f} GB)")
+        videos = load(p)["videos"]
+        return [f for f in sizes if not videos[f].get("deleted")]
+
+    def cutting(on):
+        def fn(idx):
+            for x in idx["days"].values():
+                x.pop("cutting", None)
+            if on:
+                for f in todo:
+                    idx["days"][idx["videos"][f]["day"]]["cutting"] = True
+        update(p, fn)
+    todo = register()
+    cutting(False)                                      # left over from a run that was stopped
     if not todo:
         log(p, "Nothing in inputs.")
         check_rallies(cfg, p); return
 
     # 2. best plays (skips videos already done)
     py = sys.executable
-    if any(not plays_done(p, f, sizes[f]) for f in todo):
-        run(p, [py, os.path.join(HERE, "best_plays.py")], "cutting best plays")
+    # Videos that arrive meanwhile are cut too, so the day's Stories are picked from all of them.
+    tried, t0 = set(), time.time()
+    while True:
+        cut = [f for f in todo if f not in tried and not plays_done(p, f, sizes[f])]
+        if cut:
+            cutting(True)
+            tried.update(cut)
+            run(p, [py, os.path.join(HERE, "best_plays.py")], "cutting best plays")
+
+            def count(idx):
+                for f in cut:
+                    if not plays_done(p, f, sizes[f]):
+                        v = idx["videos"][f]
+                        v["play_fails"] = v.get("play_fails", 0) + 1
+                        log(p, f"   {f}: best plays could not be cut (try {v['play_fails']}); see logs/errors.log")
+            update(p, count)
+        now_in, busy = _inputs(p)
+        if busy and tried and time.time() - t0 < UPLOAD_WAIT:
+            log(p, f"Game-day Stories wait for this upload: {', '.join(busy)}")
+            locks.note("detect", "waiting for an upload to finish")
+            cutting(True)
+            time.sleep(60); continue
+        fresh = {f: n for f, n in now_in.items() if sizes.get(f) != n} if tried else {}
+        if not fresh:
+            break
+        sizes.update(fresh)
+        todo = register()
+        tried -= set(fresh)
+    cutting(False)
 
     # 3. all game-day Stories, right away
     run(p, [py, os.path.join(HERE, "daily.py"), "post-story"], "game-day Stories")
@@ -241,7 +302,10 @@ def _score(meta):
 def day_clips(p, idx, day):
     """{clip name: (path, details)} of a game day's best plays. None while they are still being cut."""
     vids = {f: v for f, v in idx["videos"].items() if v["day"] == day}
-    if not vids or any(not v.get("deleted") and not plays_done(p, f, v["size"]) for f, v in vids.items()):
+    if idx["days"].get(day, {}).get("cutting"):         # cmd_process is still collecting the day's videos
+        return None
+    if not vids or any(not v.get("deleted") and v.get("play_fails", 0) < 2 and not plays_done(p, f, v["size"])
+                       for f, v in vids.items()):       # (a broken video doesn't hold the others back)
         return None
     stems, out = {os.path.splitext(f)[0] for f in vids}, {}
     for sub in ("posted", "inprogress"):
