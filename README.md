@@ -104,7 +104,8 @@ Each Story is a square, native-resolution crop on the player with a label (SMASH
 BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
 Settings in `ig_config.env`: `PLAYS_PER_VIDEO=12`, `PLAY_MIN_SCORE=1.6`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
 `PLAY_NEED_SAVE=1` (0 = keep dives/digs even when the ball wasn't saved).
-When 2+ new videos are waiting, they are scanned at the same time (`PLAY_WORKERS=2`, 1 = one by one).
+When 2+ new videos are waiting, they are scanned at the same time: up to 4, fewer when the
+server has under 8 CPU threads or under 6 GB of free memory (`PLAY_WORKERS=4` forces 4, 1 = one by one).
 About 15-25 min per hour of video on a laptop CPU (the ball check adds ~10-15 s per smash/block).
 
 ## YouTube (`yt_posts.py`)

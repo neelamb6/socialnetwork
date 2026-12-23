@@ -33,7 +33,8 @@ Usage
 Settings (env or ig_config.env): PLAYS_PER_VIDEO=6  PLAY_MIN_SCORE=2.0  PLAY_DIG_MIN=2.4  PLAY_PRE=3.0  PLAY_POST=2.5
   PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
   PLAY_NEED_CONTACT=0  skip the ball-contact check on smashes/blocks (faster)
-  PLAY_WORKERS=2     videos scanned at the same time (1 = one by one)
+  PLAY_WORKERS=auto  videos scanned at the same time: up to 4, fewer if the machine has under 8 CPU
+                     threads or little free memory. A number = exactly that many (1 = one by one)
   PLAY_GROUPS=0      don't sort the clips into per-player folders (plays/players/)
 """
 import json, os, subprocess, sys, time
@@ -44,7 +45,7 @@ import ig_reels as ig
 
 SET = {"PLAYS_PER_VIDEO": "6", "PLAY_MIN_SCORE": "2.0", "PLAY_DIG_MIN": "2.4", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
        "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1",
-       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "PLAY_WORKERS": "2", "INPUTS_DIR": ""}
+       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "PLAY_WORKERS": "auto", "INPUTS_DIR": ""}
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
 RULES = 6          # bump when the play rules change: old videos are re-scored from the pose cache
@@ -644,6 +645,22 @@ def scan_video(cfg, s, v, only_list=False, force=False):
     return len(keep)
 
 
+def worker_count(want, videos):
+    """How many videos to scan at once. auto: up to 4, 2 CPU threads and 1.5 GB of free memory for each."""
+    if str(want).strip().lower() != "auto":
+        return max(1, min(int(want), videos))
+    cores, free = os.cpu_count() or 2, None
+    try:
+        free = next(int(x.split()[1]) / 1e6 for x in open("/proc/meminfo") if x.startswith("MemAvailable"))
+    except (OSError, StopIteration):
+        pass                                            # not Linux
+    n = max(1, min(4, max(2, cores // 2), int(free / 1.5) if free is not None else 4, videos))
+    if n < min(4, videos):
+        say(f"{n} at a time instead of {min(4, videos)}: {cores} CPU threads"
+            + (f", {free:.1f} GB memory free" if free is not None else "") + " (PLAY_WORKERS=4 forces 4)")
+    return n
+
+
 def _worker(job):
     """one video in its own process (parallel mode)."""
     global _TAG
@@ -688,13 +705,27 @@ def main():
         else:
             todo.append(v)
 
-    n = min(max(1, int(s["PLAY_WORKERS"])), len(todo))
+    n = worker_count(s["PLAY_WORKERS"], len(todo))
     if n > 1:                                          # 2+ new videos: scan them at the same time
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor
         say(f"{len(todo)} videos, scanning {n} at a time")
+        jobs, left = {}, []
         with ProcessPoolExecutor(max_workers=n, mp_context=mp.get_context("spawn")) as ex:
-            list(ex.map(_worker, [(v, only_list, force, n) for v in todo]))
+            jobs = {v: ex.submit(_worker, (v, only_list, force, n)) for v in todo}
+            for v, j in jobs.items():
+                try:
+                    j.result()
+                except Exception:                      # a scan was killed, almost always out of memory
+                    left.append(v)
+        if left:
+            say(f"A scan was stopped by the system (out of memory?): doing {len(left)} videos one by one")
+            for v in left:                             # continues from the moments already checked
+                with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as ex:
+                    try:
+                        ex.submit(_worker, (v, only_list, False, 1)).result()
+                    except Exception as e:
+                        say(f"{os.path.basename(v)} FAILED: {e}")
     else:
         for v in todo:
             scan_video(cfg, s, v, only_list, force)
