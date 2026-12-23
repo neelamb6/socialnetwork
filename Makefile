@@ -154,13 +154,13 @@ ig-resume: ## clear the pause after fixing a token/blocked error
 	rm -f $(OUTPUTS)/.ig_work/.paused $(OUTPUTS)/.ig_work/.backoff && echo "Instagram posting resumed"
 
 ##@ Game day (daily.py)
-day: ## run the game-day steps now: rallies, plays, YouTube video, delete finished inputs
+day: ## run the game-day steps now: best plays, all Stories, YouTube video, rallies, delete finished inputs
 	$(PY) $(REPO)/daily.py process
-day-story: ## post the next game-day player Story (all of one player's plays)
+day-story: ## post all game-day Stories that are waiting (9 at most per game day)
 	$(PY) $(REPO)/daily.py post-story --now
-day-story-preview: ## build the next player Story without posting
+day-story-preview: ## list the game-day Stories and build the first one, without posting
 	$(PY) $(REPO)/daily.py preview-story
-day-story-scheduled: ## (cron) next player Story if an hour has passed
+day-story-scheduled: ## (cron) post game-day Stories that are ready but not up yet
 	$(PY) $(REPO)/daily.py post-story
 day-status: ## each input video: rallies / plays / YouTube done?  today's Stories
 	$(PY) $(REPO)/daily.py status

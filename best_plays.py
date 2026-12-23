@@ -19,16 +19,18 @@ How it finds plays (all local, free):
      people standing next to the camera are never picked. Standing sets/free balls are ignored.
   3. Dives and digs only count when a teammate plays the ball next (ball saved, rally goes on).
      Smashes and blocks: the ball is followed around the hit (YOLO11 sports-ball detector).
-       soft set off the hands -> dropped;  block -> fast ball must touch the hands;
-       standing hit at the net -> kept only if the ball leaves the hand fast.
-  4. Best plays first, at least PLAY_GAP seconds apart; weak or tiny far-away players skipped.
+       smash -> the player must be in the air AND the ball must be seen leaving the hand fast;
+       block -> a fast ball must touch the hands. Standing swings, tips, sets and hits where
+       the ball was not clearly seen are basic hits: dropped.
+  4. Ranked by jump + reach + ball speed; the best PLAYS_PER_VIDEO, at least PLAY_GAP seconds
+     apart (at most 2 digs per video). Fewer good plays = fewer clips.
 
 Usage
   python3 best_plays.py                 # all new videos in inputs/
   python3 best_plays.py IMG_1234.MOV    # one video (path or name in inputs/)
   python3 best_plays.py --list          # only print what it would cut
   python3 best_plays.py --force         # redo videos already scanned
-Settings (env or ig_config.env): PLAYS_PER_VIDEO=12  PLAY_MIN_SCORE=1.6  PLAY_PRE=3.0  PLAY_POST=2.5
+Settings (env or ig_config.env): PLAYS_PER_VIDEO=6  PLAY_MIN_SCORE=2.0  PLAY_DIG_MIN=2.4  PLAY_PRE=3.0  PLAY_POST=2.5
   PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
   PLAY_NEED_CONTACT=0  skip the ball-contact check on smashes/blocks (faster)
   PLAY_WORKERS=2     videos scanned at the same time (1 = one by one)
@@ -40,12 +42,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ig_reels as ig
 
-SET = {"PLAYS_PER_VIDEO": "12", "PLAY_MIN_SCORE": "1.6", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
+SET = {"PLAYS_PER_VIDEO": "6", "PLAY_MIN_SCORE": "2.0", "PLAY_DIG_MIN": "2.4", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
        "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1",
        "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "PLAY_WORKERS": "2", "INPUTS_DIR": ""}
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
-RULES = 5          # bump when the play rules change: old videos are re-scored from the pose cache
+RULES = 6          # bump when the play rules change: old videos are re-scored from the pose cache
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".mkv", ".avi")
 
 
@@ -477,7 +479,7 @@ def pose_plays(cfg, video, cands, w, h):
         sys.exit("Needs the free pose detector once:  python3 -m pip install --user ultralytics")
     W, H, fps, half = 1280, 720, 6, 1.5
     plays = []
-    for n, c in enumerate(cands, 1):
+    for c in cands:
         st = max(0.0, c - half)
         p = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-ss", f"{st:.2f}", "-t", f"{2 * half:.2f}",
                               "-i", video, "-an", "-vf", f"fps={fps},scale={W}:{H}", "-f", "rawvideo",
@@ -492,8 +494,6 @@ def pose_plays(cfg, video, cands, w, h):
             k += 1
         p.wait()
         plays.append(frames)
-        if n % 10 == 0:
-            say(f"   checked {n}/{len(cands)} moments")
     return plays
 
 
@@ -507,45 +507,51 @@ def confirm_plays(cfg, s, v, key, windows, base, limit, gap=None):
     saves = jload(save_p)
     con_p = os.path.join(base, ".contact_cache.json")
     contacts = jload(con_p)
-    keep, checked = [], 0
+    good, checked = [], 0
     for p in plays:
-        if p["score"] < float(s["PLAY_MIN_SCORE"]):
+        if p["score"] < float(s["PLAY_DIG_MIN" if p["kind"] == "dig" else "PLAY_MIN_SCORE"]):
             continue
-        if not all(abs(p["t"] - q["t"]) >= gap for q in keep):
-            continue
-        if p["kind"] in ("dig", "dive") and s["PLAY_NEED_SAVE"] != "0":
-            ck = f"{key}@{p['t']}"
-            if ck not in saves:
-                saves[ck] = team_touch_after(cfg, v, p)
-                jset(save_p, {ck: saves[ck]})
-            if not saves[ck]:
-                say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
-                continue
-        if p.get("need_ball") and (s["PLAY_NEED_CONTACT"] == "0" or checked >= 40):
-            continue
-        if p["kind"] in ("smash", "block") and s["PLAY_NEED_CONTACT"] != "0":
-            ck = f"{key}@{p['t']}"
-            checked += p.get("need_ball", False) and ck not in contacts
+        if p.get("need_ball"):
+            continue                                   # not in the air: a basic hit
+        if any(abs(p["t"] - q["t"]) < 1.0 for q in good):
+            continue                                   # same moment, already confirmed
+        ck = f"{key}@{p['t']}"
+        if p["kind"] in ("dig", "dive"):
+            if s["PLAY_NEED_SAVE"] != "0":
+                if ck not in saves:
+                    saves[ck] = team_touch_after(cfg, v, p)
+                    jset(save_p, {ck: saves[ck]})
+                if not saves[ck]:
+                    say(f"   skip {p['kind']} at {p['t']:.1f}s: ball not kept alive")
+                    continue
+        elif s["PLAY_NEED_CONTACT"] != "0":
             if ck not in contacts:
+                if checked >= 40:                      # ~10-15 s each: only the 40 best jumps of a video
+                    continue
+                checked += 1
                 try:
                     contacts[ck] = list(ball_contact(cfg, v, p))
-                except Exception as e:                 # no ball model etc: keep the pose decision
-                    say(f"   ball check failed ({e}); keeping pose result")
+                except Exception as e:                 # no ball model: only clearly big jumps count
+                    say(f"   ball check failed ({e}); keeping big jumps only")
                     contacts[ck] = ["?", {}]
                 jset(con_p, {ck: contacts[ck]})
             kind, info = contacts[ck]
             kind = "?" if kind == "?" else contact_kind(info)
             if kind in ("smash", "block"):
                 p["kind"] = kind
-            elif p.get("need_ball"):
-                continue                               # standing hit without a hard ball: not a highlight
-            elif kind == "?" or (p["kind"] == "smash" and kind != "set"):
-                pass                                   # ball not visible: trust the body pose (smash only)
-            else:
-                why = "ball only set, not hit" if kind == "set" else "no ball contact on the block"
-                say(f"   skip {p['kind']} at {p['t']:.1f}s: {why}")
+                speed = info["v_out" if kind == "smash" else "v_in"]
+                p["ball_speed"] = speed
+                p["score"] = round(p["score"] + min(1.5, max(0.0, speed - SMASH_SPEED) / 6), 3)
+            elif not (kind == "?" and p["score"] >= 2.8):
+                say(f"   skip {p['kind']} at {p['t']:.1f}s: " + (
+                    "ball only set, not hit" if kind == "set" else "no hard ball contact seen"))
                 continue
-        keep.append(p)
+        good.append(p)
+    keep = []
+    for p in sorted(good, key=lambda p: -p["score"]):
+        if all(abs(p["t"] - q["t"]) >= gap for q in keep) and \
+                not (p["kind"] == "dig" and sum(q["kind"] == "dig" for q in keep) >= 2):
+            keep.append(p)
         if len(keep) >= limit:
             break
     return keep
@@ -612,7 +618,10 @@ def scan_video(cfg, s, v, only_list=False, force=False):
         have = [(f[0][0] + f[-1][0]) / 2 for f in windows if f]
         new = [c for c in cands if all(abs(c - u) > 1.5 for u in have)]
         say(f"   {len(cands)} busy moments ({len(new)} new) -> checking body poses")
-        windows += pose_plays(cfg, v, new, w, h)
+        for i in range(0, len(new), 20):               # saved as it goes: a restart continues from here
+            windows += pose_plays(cfg, v, new[i:i + 20], w, h)
+            jset(cache_p, {key: windows})
+            say(f"   {min(i + 20, len(new))}/{len(new)} moments checked")
         jset(cache_p, {key: windows, key + "#n": want})
     del cache
     keep = confirm_plays(cfg, s, v, key, windows, base, int(s["PLAYS_PER_VIDEO"]))

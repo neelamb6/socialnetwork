@@ -25,7 +25,6 @@ import hmac
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -86,12 +85,6 @@ def status_of(name):
 
 # ---------------------------------------------------------------- controls (buttons)
 PY = sys.executable
-LOCKDIR = os.environ.get("LOCKDIR") or "/tmp"
-_P = "" if os.environ.get("LOCKDIR") else "volley_"           # host cron uses /tmp/volley_detect.lock
-
-
-def _lock(name):
-    return os.path.join(LOCKDIR, f"{_P}{name}.lock")
 
 
 def _sh(*a):
@@ -106,20 +99,20 @@ ACTIONS = {
     "yt-status":        ("Check", "YouTube status", "Shorts/videos waiting, uploads today, sign-in", _sh("yt_posts.py", "status"), None, False),
     "day-status":       ("Check", "Game day status", "each input video: rallies / plays / YouTube done, today's Stories", _sh("daily.py", "status"), None, False),
     "check":            ("Check", "Tools and config", "ffmpeg, cloudflared, detector, config files, folders", ["make", "-s", "-C", HERE, "check", f"OUTPUTS={OUT}", f"INPUTS={INPUTS}"], None, False),
-    "preview-reel":     ("Preview (posts nothing)", "Next Reel", "builds the next Reel + cover + caption", _sh("ig_reels.py", "preview", "1"), "ig", False),
-    "preview-story":    ("Preview (posts nothing)", "Next game-day Story", "builds the next player Story: one player's plays joined", _sh("daily.py", "preview-story"), "ig", False),
-    "preview-status":   ("Preview (posts nothing)", "Next Reel Story", "Story of the next Reel that has no Story yet", _sh("ig_reels.py", "preview-status"), "ig", False),
-    "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), "ig", False),
+    "preview-reel":     ("Preview (posts nothing)", "Next Reel", "builds the next Reel + cover + caption", _sh("ig_reels.py", "preview", "1"), None, False),
+    "preview-story":    ("Preview (posts nothing)", "Game-day Stories", "lists today's Stories (9 at most) and builds the first one", _sh("daily.py", "preview-story"), None, False),
+    "preview-status":   ("Preview (posts nothing)", "Next Reel Story", "Story of the next Reel that has no Story yet", _sh("ig_reels.py", "preview-status"), None, False),
+    "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), None, False),
     "preview-short":    ("Preview (posts nothing)", "Next YouTube Short", "builds the vertical Short", _sh("yt_posts.py", "preview-short"), "yt", False),
-    "day":              ("Process", "Run game day now", "rallies + best plays for new inputs, YouTube video, delete finished inputs", _sh("daily.py", "process"), "detect", True),
+    "day":              ("Process", "Run game day now", "new inputs: best plays, all Stories, YouTube video, then rallies; deletes finished inputs", _sh("daily.py", "process"), "detect", True),
     "preview-anim":     ("Process", "Make an animated video", "free AI model animates your best smash / block / dive (about 1 a day)", _sh("animate.py", "make", "1"), "anim", False),
     "detect":           ("Process", "Cut rallies only", "new videos in inputs -> rally clips in inprogress", ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh")], "detect", False),
     "plays":            ("Process", "Cut best plays only", "smash / block / dive clips from new inputs", _sh("best_plays.py"), "detect", False),
-    "post-reel":        ("Post now", "Post a Reel", "next rally in the queue (counts toward 10/day)", _sh("ig_reels.py", "post-next"), "ig", True),
-    "post-status":      ("Post now", "Post a Reel Story", "best play of the next Reel that has no Story yet", _sh("ig_reels.py", "post-status"), "ig", True),
-    "post-story":       ("Post now", "Post a game-day Story", "next player: all their plays in one Story (skips the 1 h wait)", _sh("daily.py", "post-story", "--now"), "ig", True),
-    "post-animated":    ("Post now", "Post an animated Reel", "next AI video from animated/inprogress", _sh("ig_reels.py", "post-animated"), "ig", True),
-    "post-carousel":    ("Post now", "Post the carousel", "dive/smash photo post now (ignores the every-3-days rule)", _sh("ig_reels.py", "post-carousel"), "ig", True),
+    "post-reel":        ("Post now", "Post a Reel", "next rally in the queue (counts toward 10/day)", _sh("ig_reels.py", "post-next"), None, True),
+    "post-status":      ("Post now", "Post a Reel Story", "best play of the next Reel that has no Story yet", _sh("ig_reels.py", "post-status"), None, True),
+    "post-story":       ("Post now", "Post all game-day Stories", "every Story still waiting, one right after the other (9 at most per game day)", _sh("daily.py", "post-story", "--now"), None, True),
+    "post-animated":    ("Post now", "Post an animated Reel", "next AI video from animated/inprogress", _sh("ig_reels.py", "post-animated"), None, True),
+    "post-carousel":    ("Post now", "Post the carousel", "dive/smash photo post now (ignores the every-3-days rule)", _sh("ig_reels.py", "post-carousel"), None, True),
     "post-short":       ("Post now", "Post a YouTube Short", "next rally as a Short (counts toward 10/day)", _sh("yt_posts.py", "post-short"), "yt", True),
     "post-video":       ("Post now", "Upload a full video", "next full game video from inputs to YouTube", _sh("yt_posts.py", "post-video"), "yt", True),
     "ig-resume":        ("Fix", "Resume Instagram", "clear the pause after a token / limit error", None, None, False),
@@ -159,9 +152,9 @@ def _run(j, cmd, lock):
     with open(j["log"], "w") as lf:
         if cmd is None:
             lf.write(_resume()); j["rc"], j["end"] = 0, time.time(); return
-        if lock and shutil.which("flock"):
-            os.makedirs(LOCKDIR, exist_ok=True)
-            cmd = ["flock", "-n", "-E", "75", _lock(lock)] + cmd
+        if lock:                                    # Instagram jobs lock themselves (see locks.py)
+            cmd = _sh("locks.py", "run", lock, "--wait", "0" if lock == "detect" else "1800",
+                      "--what", j["label"], "--") + cmd
         lf.write(f"$ {' '.join(cmd)}\n"); lf.flush()
         env = dict(os.environ, PYTHONUNBUFFERED="1")
         try:
@@ -169,8 +162,9 @@ def _run(j, cmd, lock):
         except Exception as e:
             lf.write(f"could not start: {e}\n"); rc = 1
         if rc == 75:
-            lf.write("\nBusy: the schedule (or another button) is running this kind of job right now. "
-                     "Try again in a few minutes.\n")
+            lf.write("\nNothing is wrong and no restart is needed: the job named above is still working. " + (
+                "The game-day run does every step for new videos by itself, so there is nothing to press.\n"
+                if lock == "detect" else "Try again when it is done.\n"))
         j["rc"], j["end"] = rc, time.time()
 
 
@@ -231,8 +225,8 @@ def tail(path, n=None):
 
 # ---------------------------------------------------------------- schedule (Schedule tab)
 JOB_NAMES = [   # (text in the cron command, label, what it does)
-    ("daily.py process", "Cut rallies + plays", "game day: new videos in inputs -> rally clips (Reels/Shorts) + best plays (Stories/carousel), full video to YouTube, then delete it"),
-    ("daily.py post-story", "Game-day Story", "one per player of the game day, all their plays joined, one an hour"),
+    ("daily.py process", "Game day", "new videos in inputs: best plays, all game-day Stories, full video to YouTube, then rally clips (Reels/Shorts); then deletes the video"),
+    ("daily.py post-story", "Game-day Stories", "posts any that are ready but not up yet, all at once (9 at most per game day)"),
     ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
     ("check-token", "Instagram token check", "renews the token if it can, warns 10 days before it expires"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally in the queue"),
@@ -370,7 +364,7 @@ def progress():
         posted = sum(1 for dd in idx.get("days", {}).values() for at in (dd.get("story_at") or {}).values()
                      if at[:10] == today)
         out.append({"name": "Player Stories today", "value": str(posted),
-                    "note": "game day: one Story per player with all their plays, one an hour"})
+                    "note": "game day: 9 at most, all posted together"})
         waiting = [f for f, v in idx.get("videos", {}).items() if not v.get("deleted")]
         out.append({"name": "Game videos", "value": str(len(waiting)), "note": "in inputs, not finished yet"})
     except Exception:

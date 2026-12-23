@@ -105,7 +105,11 @@ def history(d):
 
 
 def save_history(d, h):
-    json.dump(h, open(os.path.join(d["work"], "history.json"), "w"), indent=2)
+    """Add h to what is on disk: a Short may have posted while a long video upload was running."""
+    def merge(cur):
+        for k, v in h.items():
+            cur[k] = dict(cur.get(k) or {}, **v) if isinstance(v, dict) else v
+    ig.locks.update_json(os.path.join(d["work"], "history.json"), merge, {"shorts": {}, "videos": {}}, indent=2)
 
 
 def today_count(h, kind):
@@ -430,10 +434,19 @@ def make_thumbnail(cfg, video, out):
     # Use the best action moment from one of this game's rally clips (fast), else 30% in.
     stem = os.path.splitext(os.path.basename(video))[0]
     out_dir = cfg["OUTPUTS_DIR"]
+    best = None                                    # game day uploads before rallies are cut: use its best play
+    pdir = os.path.join(out_dir, "plays", "inprogress")
+    for n in os.listdir(pdir) if os.path.isdir(pdir) else []:
+        if n.startswith(stem + "_play_") and n.endswith(".json"):
+            m = ig.locks.read_json(os.path.join(pdir, n))
+            if "t" in m and (best is None or m.get("score", 0) > best.get("score", 0)):
+                best = m
     clips = sorted(os.path.join(f, n) for f in (os.path.join(out_dir, "inprogress"), os.path.join(out_dir, "posted"))
                    if os.path.isdir(f) for n in os.listdir(f) if n.startswith(stem + "_rally_"))
     src, t = video, ig.probe(cfg, video)[0] * 0.3
-    if clips:
+    if best:
+        t = float(best["t"])
+    elif clips:
         try:
             src = clips[0]
             t = ig.best_action_frame(cfg, src, ig.probe(cfg, src)[0])[0]
@@ -506,6 +519,15 @@ def cmd_post_short(cfg, d):
 
 
 def cmd_post_video(cfg, d):
+    try:                                            # game day and the button never upload the same video twice
+        with ig.locks.hold("ytvideo", "Uploading a full video to YouTube"):
+            _post_video(cfg, d)
+    except ig.locks.Busy as e:
+        log(d, f"Videos: {e} is still running; not starting a second upload.")
+        sys.exit(ig.locks.BUSY)
+
+
+def _post_video(cfg, d):
     _need_sign_in(cfg, d)
     h = history(d)
     lim = int(cfg["YT_VIDEOS_PER_DAY"])

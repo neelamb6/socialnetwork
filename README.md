@@ -86,8 +86,10 @@ pose model checks each one. Only four kinds are kept:
 next to the camera are never picked; standing sets/free balls are ignored. Dives and digs only
 count if a teammate plays the ball next (ball saved). For smashes and blocks a second free model
 (YOLO11 `sports ball`, `yolo11s.pt`, ~19 MB, downloads once next to the script) follows the ball
-for 0.8 s around the hit: a soft set is dropped, a standing hit at the net is kept only when the
-ball is hit hard, and blocks need the ball to touch the hands (`PLAY_NEED_CONTACT=0` turns this off). Delete any clip (and its .jpg/.json) you
+for 0.8 s around the hit: a smash needs a jump and a ball that clearly leaves the hand fast, a block needs
+a fast ball touching the hands (`PLAY_NEED_CONTACT=0` turns this off). Standing swings, tips and hits where
+the ball was not clearly seen are dropped. The best 6 per video are kept (`PLAYS_PER_VIDEO`), ranked by
+jump, reach and ball speed. Delete any clip (and its .jpg/.json) you
 don't like before it posts.
 Plays of the same person are also sorted into `outputs/plays/players/<day>_player_01/` (hard
 links, no extra space, posting is unchanged), each with a `who.jpg` crop of the player. It goes by
@@ -163,10 +165,12 @@ Never commit them.
 ## Game day (daily.py)
 
 1. Upload the day's videos to `inputs/` (phone: the upload page, `http://<server-ip>:8088`).
-2. Every 30 minutes `daily.py process` picks up finished uploads (any video in `inputs/` is that day's game),
-   cuts the rallies and best plays, uploads the full video to YouTube, and deletes the video from `inputs/`
-   once all three are done. The index is `outputs/.daily/index.json`; `make day-status` shows it.
-3. Game-day Stories: one per player, all their plays from that game day in one Story (players from `play_groups.py`), one an hour (`daily.py post-story`). `DAY_STORY_MODE=best` brings back the old 3 best plays.
+2. Every 30 minutes `daily.py process` picks up finished uploads (any video in `inputs/` is that day's game) and
+   does, in this order: best plays, all game-day Stories, full video to YouTube, rallies. Then it deletes the video
+   from `inputs/`. The index is `outputs/.daily/index.json`; `make day-status` shows it and what is running now.
+3. Game-day Stories go up together, right after the plays are cut (between 7:00 and 23:00, `DAY_STORY_HOURS`).
+   One per player (`play_groups.py`), never more than `DAY_STORY_MAX=9` per game day: players with the most similar
+   outfits are joined first, then the best leftover plays share the last Story.
    Reel Stories are separate: 2 hours before each Reel, a Story of that Reel's best play (`ig_reels.py post-status`).
 4. Reels 10 a day, YouTube Shorts 10 a day, a photo carousel every 3 days (see `crontab.server`).
 

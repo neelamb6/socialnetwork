@@ -13,8 +13,8 @@ The image holds only the code and tools. Your videos and your secrets stay on th
 
 | When | What |
 |---|---|
-| Every 30 min | Game day: new videos in `inputs/` get rallies and best plays cut, the full video goes to YouTube, then the video is deleted from `inputs/` |
-| Every hour, 7:10-23:10 | Game-day player Stories: one Story per player, all of their plays from that day joined (best player first; leftovers carry over up to 3 days) |
+| Every 30 min | Game day, in this order: best plays cut, all game-day Stories posted at once, full video to YouTube, rallies cut for Reels/Shorts, video deleted from `inputs/` |
+| :10 and :40, 7:10-22:40 | Game-day Stories that are ready but not up yet (finished at night, or a post failed): all at once. At most 9 per game day |
 | 2 h before each Reel, 6:00-19:30 | Reel Story: the best play of the Reel that is about to post (no smash, block, dive or dig = no Story) |
 | 10 a day, 8:00-21:30 | Instagram Reels (30 in 3 days) |
 | 10 a day, 8:15-21:45 | YouTube Shorts (30 in 3 days) |
@@ -55,12 +55,12 @@ Open `http://<server-ip>:8088` on your phone. With no `UPLOAD_PASSWORD` in `ig_c
 Controls buttons:
 
 - Check (safe): Instagram status, YouTube status, game-day status, tools and config.
-- Preview (posts nothing): next Reel with its cover, next game-day Story, the photo carousel, next YouTube Short. The built video or photos play right on the page. You can remove carousel photos you don't like before posting.
+- Preview (posts nothing): next Reel with its cover, the game-day Stories, the photo carousel, next YouTube Short. The built video or photos play right on the page. You can remove carousel photos you don't like before posting.
 - Process: run game day now, cut rallies only, cut best plays only.
 - Post now (asks first): a Reel, a Story (skips the 90-minute wait), the carousel (ignores the every-3-days rule), a Short, a full YouTube video.
 - Fix: resume Instagram after a pause.
 
-The buttons use the same locks as the schedule. If the scheduler is already doing that kind of job, the button shows "busy" instead of posting twice.
+The buttons use the same locks as the schedule (`locks.py`). A posting button waits its turn and shows what it is waiting for; "Cut" buttons say so when the game-day run is already doing the work. Locks end with their job, so a restart is never needed to clear one.
 Manual Reels and Shorts count toward the 10-a-day limits.
 
 ## Everyday commands (run from the repo folder)

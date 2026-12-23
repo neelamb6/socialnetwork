@@ -38,6 +38,7 @@ import base64, datetime as dt, json, os, random, re, shutil, subprocess, sys, ti
 import urllib.parse, urllib.request, urllib.error
 
 import ssl
+import locks
 import logutil
 
 
@@ -555,11 +556,16 @@ def ai_caption(cfg, frames, length_s, title):
 def pick_fresh(d, key, options, avoid_words=0, save=True):
     """Pick an option not used before until every option has been used (history in work dir).
     avoid_words=N: also skip options sharing a main word with the last N picks."""
-    hist_path = os.path.join(d["work"], "history.json")
-    try:
-        hist = json.load(open(hist_path))
-    except Exception:
-        hist = {}
+    if save:
+        return locks.update_json(hist_file(d), lambda h: _pick_fresh(h, key, options, avoid_words))
+    return _pick_fresh(locks.read_json(hist_file(d)), key, options, avoid_words)
+
+
+def hist_file(d):
+    return os.path.join(d["work"], "history.json")
+
+
+def _pick_fresh(hist, key, options, avoid_words=0):
     used = hist.get(key, [])
     keep = max(1, len(options) - 1)
     fresh = [o for o in options if o not in used[-keep:]] or list(options)
@@ -572,9 +578,7 @@ def pick_fresh(d, key, options, avoid_words=0, save=True):
     age = {o: (len(used) - 1 - used[::-1].index(o) if o in used else -1) for o in fresh}
     oldest = min(age.values())
     choice = random.choice([o for o in fresh if age[o] == oldest] if oldest >= 0 else fresh)
-    if save:
-        hist[key] = (used + [choice])[-400:]
-        json.dump(hist, open(hist_path, "w"))
+    hist[key] = (used + [choice])[-400:]
     return choice
 
 
@@ -935,22 +939,17 @@ def clip_plays(cfg, d, clip):
         cache = json.load(open(cp))
     except Exception:
         cache = {}
-    key = f"{os.path.basename(clip)}:{os.path.getsize(clip)}"
+    import best_plays
+    key = f"{os.path.basename(clip)}:{os.path.getsize(clip)}#r{best_plays.RULES}"   # new rules = look again
     if key in cache:
         return cache[key]
-    import best_plays
     log(d, f"   looking for real plays in {os.path.basename(clip)} ...")
     plays = best_plays.clip_plays(cfg, clip)
     if plays is None:
         log(d, "   pose detector missing (python3 -m pip install --user ultralytics): no play check")
         return None
     plays = [{k: p[k] for k in ("t", "kind", "score", "box")} for p in plays]
-    try:
-        cache = json.load(open(cp))
-    except Exception:
-        cache = {}
-    cache[key] = plays
-    json.dump(cache, open(cp, "w"), indent=1)
+    locks.update_json(cp, lambda c: c.update({key: plays}), indent=1)
     return plays
 
 
@@ -1507,9 +1506,21 @@ class _Tunnel:
         self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         self.url, last, t0, self.out = None, [], time.time(), []
+        import queue as _q, threading
+        lines = _q.Queue()                         # read in the background: a silent cloudflared must never
+                                                   # hang the job (it would keep the Instagram lock forever)
+        threading.Thread(target=lambda p=self.proc: [lines.put(x) for x in p.stderr], daemon=True).start()
+
+        def readline():
+            try:
+                return lines.get(timeout=1)
+            except _q.Empty:
+                return ""
         while time.time() - t0 < 60 and not self.url:
-            line = self.proc.stderr.readline()
-            if not line and self.proc.poll() is not None:
+            line = readline()
+            if not line:
+                if self.proc.poll() is None:
+                    continue
                 break
             self.out.append(line.rstrip())
             if " ERR " in line or "error" in line.lower():
@@ -1523,11 +1534,12 @@ class _Tunnel:
         # new hostname locally: an early miss gets cached by macOS for minutes)
         t0 = time.time()
         while time.time() - t0 < 90:
-            line = self.proc.stderr.readline()
-            if not line and self.proc.poll() is not None:
+            line = readline()
+            if not line:
+                if self.proc.poll() is None:
+                    continue
                 break
             if "Registered tunnel connection" in line or "Connection registered" in line:
-                __import__("threading").Thread(target=lambda p=self.proc: [None for _ in p.stderr], daemon=True).start()
                 return True, ""
             self.out.append(line.rstrip())
             if " ERR " in line:
@@ -1688,10 +1700,6 @@ def cmd_link_test(cfg, d):
 
 
 def cmd_post_next(cfg, d):
-    lock = os.path.join(d["work"], ".lock")
-    if os.path.exists(lock) and time.time() - os.path.getmtime(lock) < 3600:
-        log(d, "Another post is in progress; skipping."); return
-    open(lock, "w").close()
     clip = None
     try:
         if not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
@@ -1761,8 +1769,6 @@ def cmd_post_next(cfg, d):
         except Exception:
             pass
         sys.exit(1)
-    finally:
-        os.path.exists(lock) and os.remove(lock)
 
 
 def cmd_preview(cfg, d, n):
@@ -2059,11 +2065,8 @@ def post_stories(cfg, d, clip, meta, again=False):
         json.dump(meta, open(meta_path, "w"), indent=2)
         log(d, f"   Story {i + 1}/{len(plays)} posted ({sid})")
         try:
-            hp = os.path.join(d["work"], "history.json")
-            h = json.load(open(hp)) if os.path.exists(hp) else {}
-            h["reel_stories"] = (h.get("reel_stories", []) + [dt.datetime.now().isoformat(timespec="seconds")])[-60:]
-            with open(hp, "w") as f:
-                json.dump(h, f, indent=2)
+            now = dt.datetime.now().isoformat(timespec="seconds")
+            locks.update_json(hist_file(d), lambda h: h.update(reel_stories=(h.get("reel_stories", []) + [now])[-60:]))
         except Exception:
             pass
         if i < len(plays) - 1:
@@ -2399,11 +2402,7 @@ def build_carousel(cfg, d):
     if pose_model() is None:
         sys.exit("The photo post needs the free pose detector (finds spikes, blocks and dives).\n"
                  "Install it once:  python3 -m pip install ultralytics")
-    hist_path = os.path.join(d["work"], "history.json")
-    try:
-        hist = json.load(open(hist_path))
-    except Exception:
-        hist = {}
+    hist = locks.read_json(hist_file(d))
     used = set(hist.get("carousel_clips", []))
     n = max(2, min(10, int(cfg["CAROUSEL_SIZE"])))
     need = max(2, min(n, int(cfg.get("CAROUSEL_MIN_PHOTOS", "3"))))
@@ -2506,6 +2505,10 @@ def cmd_post_carousel(cfg, d):
         log(d, "Carousel: not enough photos passed the review; nothing posted (tries again next time)."); return
     log(d, f"Posting photo carousel ({len(meta['photos'])} photos)")
     try:
+        ig_lock = locks.acquire("ig", "Posting the carousel", LOCK_WAIT, lambda m: log(d, m))
+    except locks.Busy as e:
+        log(d, f"Carousel: gave up waiting, {e} is still running; tries again next time."); sys.exit(locks.BUSY)
+    try:
         meta["photos"] = [p for p in meta["photos"] if os.path.exists(p["file"])]
         if len(meta["photos"]) < 2:
             raise RuntimeError("need at least 2 photos in the _carousel folder")
@@ -2536,14 +2539,9 @@ def cmd_post_carousel(cfg, d):
         log_error(d, "Carousel", e, photos=", ".join(os.path.basename(p["file"]) for p in meta.get("photos", [])))
         on_fail(d, e)
         sys.exit(1)
-    hist_path = os.path.join(d["work"], "history.json")
-    try:
-        hist = json.load(open(hist_path))
-    except Exception:
-        hist = {}
-    hist["carousel_clips"] = (hist.get("carousel_clips", []) + [p["clip"] for p in meta["photos"]])[-500:]
-    hist["last_carousel"] = dt.datetime.now().isoformat(timespec="seconds")
-    json.dump(hist, open(hist_path, "w"))
+    locks.update_json(hist_file(d), lambda h: h.update(
+        carousel_clips=(h.get("carousel_clips", []) + [p["clip"] for p in meta["photos"]])[-500:],
+        last_carousel=dt.datetime.now().isoformat(timespec="seconds")))
     keep = os.path.join(d["posted"], "carousels", dt.datetime.now().strftime("%Y-%m-%d_%H%M"))
     shutil.copytree(wd, keep)
     shutil.rmtree(wd, ignore_errors=True)
@@ -2663,13 +2661,58 @@ def cmd_post_status(cfg, d):
     log(d, "   Done. Clip stays in inprogress; run post-next to post the Reel.")
 
 # ------------------------------------------------ best plays (from best_plays.py) as Stories
+# Many per kind; pick_label never repeats one until the rest are used, and avoids sharing a main
+# word with the last picks (of any kind), so Stories posted together all read differently.
 PLAY_LABELS = {
-    "smash": ["SMASH!", "BOOM!", "HIGH FLYER", "UP AT THE NET", "SENT IT", "SKY BALL"],
-    "dive": ["WHAT A DIVE", "FULL LAYOUT", "SAND? WHAT SAND?", "NOT TOUCHING THE GROUND TODAY"],
-    "block": ["ROOF!", "THE WALL", "NOT IN MY HOUSE", "STUFFED", "DENIED AT THE NET"],
-    "dig": ["BIG DIG", "GREAT RECEIVE", "HOW DID THAT COME BACK?", "DIG OF THE NIGHT"],
-    "hit": ["NICE HIT", "TOP PLAY"],
+    "smash": ["SMASH!", "BOOM!", "SENT IT", "SKY BALL", "GOODNIGHT", "HAMMER TIME", "NO CHANCE", "CLEARED FOR TAKEOFF",
+              "THUNDER", "SAY GOODBYE", "TOO FAST TO SEE", "SAND EXPLOSION", "ABSOLUTE ROCKET", "CRUSHED IT",
+              "PUT IT AWAY", "GRAVITY OFF", "HANG TIME", "HEAVY ARM", "THAT LEFT A MARK", "BYE BYE BALL", "KABOOM",
+              "NEXT POINT PLEASE", "STRAIGHT DOWN", "FULL SWING", "CANNON", "NO RETURN ADDRESS", "ABOVE THE TAPE",
+              "SOMEBODY DUCK", "SPIKED", "LIGHTS OUT", "FROM THE CLOUDS", "BRING THE HEAT", "MIC DROP", "ELBOW HIGH, BALL GONE",
+              "ZERO MERCY", "TOP SHELF", "WHO ORDERED THAT?", "DELIVERED", "SPEED LIMIT BROKEN", "AIR MAIL", "UNREAL POWER",
+              "TEE IT UP", "CASE CLOSED", "RIP TO THE SAND", "WINDMILL", "JUMP. SWING. DONE.", "FEEL THAT ONE?", "POINT!",
+              "BLINK AND MISS IT", "BOUNCE THAT"],
+    "dive": ["WHAT A DIVE", "FULL LAYOUT", "SAND? WHAT SAND?", "SUPERMAN", "ALL OUT", "NO FEAR", "FLYING LESSONS",
+             "GOT THERE!", "BODY ON THE LINE", "HORIZONTAL", "FULL STRETCH", "ONE MORE INCH", "WHATEVER IT TAKES",
+             "TAKE OFF", "SAND ANGEL", "SAVED IT", "NEVER GIVE UP ON IT", "HOW?!", "SHOWER LATER", "HEART > GRAVITY",
+             "SPLASHDOWN", "LAID OUT", "STILL ALIVE", "REFUSED TO DROP", "PENGUIN SLIDE", "DIRT NAP? NOPE", "EVERY BALL COUNTS",
+             "FINGERTIPS", "FACE FIRST", "THAT'S EFFORT", "BELLY LANDING", "OUTTA NOWHERE", "HUSTLE PLAY", "PURE GRIT",
+             "GROUND CONTROL", "AIRBORNE", "DIVE OF THE NIGHT", "LAST SECOND RESCUE", "EATING SAND", "TOTAL COMMITMENT"],
+    "block": ["ROOF!", "THE WALL", "NOT IN MY HOUSE", "STUFFED", "DENIED", "NOPE", "RETURN TO SENDER", "REJECTED",
+              "CLOSED FOR BUSINESS", "ACCESS DENIED", "NOT TODAY", "NO ENTRY", "BRICK", "SHUT DOWN", "GO HOME",
+              "DOOR SLAMMED", "TRY AGAIN", "HANDS UP!", "SWATTED", "BLOCK PARTY", "SKYSCRAPER", "WRONG WAY", "GOALIE MODE",
+              "BIG HANDS", "NO FLY ZONE", "RIGHT BACK AT YOU", "FORTRESS", "WHO SAID YOU COULD?", "TALL ORDER", "LOCKED UP",
+              "ROAD CLOSED", "PERFECT TIMING", "READ IT ALL THE WAY", "BOUNCED BACK", "NET BOSS", "PUT THAT BACK",
+              "HARD PASS", "GATEKEEPER", "TURNED AWAY", "SECURITY!"],
+    "dig": ["BIG DIG", "HOW DID THAT COME BACK?", "GREAT RECEIVE", "GLUED TO THE SAND", "ICE COLD", "NOTHING DROPS HERE",
+            "VACUUM MODE", "SOFT HANDS", "SCOOPED", "GOT YOUR BACK", "DEFENSE WINS", "STONE COLD", "ABSORBED",
+            "PLATFORM PERFECT", "LOW AND READY", "READ IT", "NICE TRY", "BALL MAGNET", "KEPT IT UP", "UP IT GOES",
+            "DINNER IS SERVED", "LIBERO LIFE", "HEAT? HANDLED", "BRICK WALL, LOW VERSION", "NOT ON MY SIDE", "CLUTCH",
+            "TEXTBOOK", "RALLY ON", "PICKED CLEAN", "ANTICIPATION", "KNEES BENT, BALL SENT", "SMOOTH OPERATOR", "UNTOUCHABLE? TOUCHED",
+            "RESCUE MISSION", "CALM UNDER FIRE", "SECOND LIFE", "FOREARMS OF STEEL", "THANK THE DEFENSE", "ZEN MODE", "STAYED LOW"],
+    "hit": ["NICE HIT", "TOP PLAY", "CLEAN CONTACT", "SMART SHOT", "WATCH THIS", "TOO GOOD", "PICK YOUR SPOT", "WELL PLAYED"],
 }
+
+
+def pick_label(d, kind):
+    """A Story label not seen lately: unused ones first, then the longest unused."""
+    pool = PLAY_LABELS.get(kind, PLAY_LABELS["hit"])
+
+    def words(t):
+        return {w for w in re.findall(r"[A-Z']+", t) if len(w) > 3}
+
+    def pick(h):
+        used = h.get("play_labels", [])
+        if not used:                                   # first run with the big lists: remember the old ones
+            used = [x for k in PLAY_LABELS for x in h.get("play_label_" + k, [])[-8:]]
+        last = {o: i for i, o in enumerate(used)}
+        never = [o for o in pool if o not in last]
+        cand = never or sorted(pool, key=lambda o: last[o])[:max(3, len(pool) // 3)]
+        recent = set().union(*map(words, used[-15:])) if used else set()
+        choice = random.choice([o for o in cand if not words(o) & recent] or cand)
+        h["play_labels"] = (used + [choice])[-600:]
+        return choice
+    return locks.update_json(hist_file(d), pick)
 
 
 def plays_dirs(cfg):
@@ -2699,8 +2742,8 @@ def build_play_story(cfg, d, clip, out):
     mt = float(pm.get("moment", dur * 0.55))
     r0, r1 = max(0.0, mt - 1.2), min(dur, mt + 0.9)          # replay window
     slow = 2.0 if cfg.get("PLAY_REPLAY", "1") == "1" else 0
-    label = pick_fresh(d, "play_label_" + kind, PLAY_LABELS.get(kind, PLAY_LABELS["hit"]))
-    lab_png = os.path.join(d["work"], "_play_label.png")
+    label = pick_label(d, kind)
+    lab_png = os.path.splitext(out)[0] + "_label.png"      # own file: two Stories may be built at once
     _text_png(label, 110, (255, 255, 255, 255), 1000).save(lab_png)
     tags = []
     info = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-i", clip], capture_output=True).stderr.decode(errors="ignore")
@@ -2727,6 +2770,7 @@ def build_play_story(cfg, d, clip, out):
     ff(cfg, *args, "-t", f"{total:.2f}", "-c:v", "libx264", "-preset", "slow", "-crf", "19",
        "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p", "-r", "30", *tags,
        "-movflags", "+faststart", out)
+    os.remove(lab_png)
     return out, label
 
 
@@ -2774,11 +2818,31 @@ def cmd_post_play(cfg, d, n=1):
             time.sleep(30)
 
 
+# what takes which lock. Buttons and the schedule wait their turn instead of failing "busy".
+LOCK_WAIT = 2700
+LOCKED = {"post-next": ("ig", "Posting a Reel"), "post-status": ("ig", "Posting a Reel Story"),
+          "post-animated": ("ig", "Posting an animated Reel"), "post-play": ("ig", "Posting a play Story"),
+          "preview": ("ig", "Building a Reel preview"), "preview-status": ("ig", "Building a Reel Story preview"),
+          "post-carousel": ("carousel", "Photo carousel"), "preview-carousel": ("carousel", "Photo carousel preview")}
+
+
 def main():
     ensure_titles()
     cfg = load_config()
     d = dirs(cfg)
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if cmd not in LOCKED:
+        return run_cmd(cfg, d, cmd)
+    name, what = LOCKED[cmd]
+    try:
+        with locks.hold(name, what, LOCK_WAIT, lambda m: log(d, m)):
+            run_cmd(cfg, d, cmd)
+    except locks.Busy as e:
+        log(d, f"{what}: gave up after {LOCK_WAIT // 60} min, {e} is still running. Nothing was posted.")
+        sys.exit(locks.BUSY)
+
+
+def run_cmd(cfg, d, cmd):
     if cmd == "post-play":
         cmd_post_play(cfg, d, int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 1)
     elif cmd == "preview-play":

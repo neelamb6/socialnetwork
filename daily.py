@@ -7,25 +7,25 @@ An index (outputs/.daily/index.json) remembers every video and what has been don
 
   python3 daily.py process      # cron every 30 min (only one runs at a time)
       1. new videos in inputs/ (finished uploading) -> added to the index with today's date
-      2. rallies cut       (run_volley_highlights.sh -> outputs/inprogress/)
-      3. best plays cut    (best_plays.py -> outputs/plays/inprogress/)
-      4. today's rallies checked for real plays (smash/block with ball contact, saved dive/dig)
-         and ranked, so the 3 best become today's Stories
-      5. full game video uploaded to YouTube (yt_posts.py post-video)
-      6. video deleted from inputs/ once 2 + 3 + 5 are all done
-  python3 daily.py post-story   # cron hourly: one Story per player of the game day: all their plays
-                                #  (best first, up to PLAYER_STORY_PLAYS) joined into one Story.
-                                #  Players come from play_groups.py (plays/players/<folder>); plays it
-                                #  could not place go together, a few per Story. Best player first,
-                                #  at least STORY_GAP_MINUTES apart; leftovers go on the next days.
+      2. best plays cut    (best_plays.py -> outputs/plays/inprogress/)
+      3. game-day Stories  all of them, one right after the other (see post-story)
+      4. full game video uploaded to YouTube (yt_posts.py post-video)
+      5. rallies cut       (run_volley_highlights.sh -> outputs/inprogress/) for the Reels and Shorts
+      6. video deleted from inputs/ once 2 + 4 + 5 are all done
+      A step that fails doesn't stop the next ones; it is tried again on the next run.
+  python3 daily.py post-story   # post every game-day Story that is still waiting (cron retries)
+                                #  One Story per player, all their plays joined, best player first,
+                                #  never more than DAY_STORY_MAX per game day: players who look alike are
+                                #  joined, and the best leftover plays share the last Story.
+                                #  All Stories are built first; Instagram is only locked while each one
+                                #  is published, so Reels and buttons keep working.
   python3 daily.py status       # what's in the index and what's left
 
 Settings (ig_config.env or environment):
-  DAY_STORY_MODE=players   players = one Story per player (all their plays); best = the day's 3 best plays
-  PLAYER_STORY_PLAYS=4     most plays in one player Story (it stays under 60 s)
-  DAY_STORY_DAYS=3         a game day's player Stories may run over this many days
-  DAY_STORIES=3            (best mode) Stories per game day
-  STORY_GAP_MINUTES=55     time between them
+  DAY_STORY_MAX=9          most Stories per game day
+  PLAYER_STORY_PLAYS=5     most plays in one Story (it stays under 60 s)
+  DAY_STORY_HOURS=7-23     Stories only go up between these hours; ready at night = posted at 7
+  DAY_STORY_DAYS=3         keep retrying a game day's Stories for this many days
   DELETE_INPUTS=1          0 = keep the videos in inputs/ (they are still only processed once)
   MIN_RALLY=15             shortest rally to cut (seconds)
 """
@@ -42,10 +42,11 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import ig_reels as ig  # noqa: E402
+import locks  # noqa: E402
 
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".avi", ".mkv")
-DEFAULTS = {"DAY_STORIES": "3", "STORY_GAP_MINUTES": "55", "DELETE_INPUTS": "1", "MIN_RALLY": "15",
-            "DAY_STORY_MODE": "players", "PLAYER_STORY_PLAYS": "4", "DAY_STORY_DAYS": "3"}
+DEFAULTS = {"DAY_STORY_MAX": "9", "PLAYER_STORY_PLAYS": "5", "DAY_STORY_HOURS": "7-23", "DAY_STORY_DAYS": "3",
+            "DELETE_INPUTS": "1", "MIN_RALLY": "15"}
 
 
 def settings(cfg):
@@ -82,16 +83,12 @@ def log(p, msg):
 
 
 def load(p):
-    try:
-        return json.load(open(p["index"]))
-    except Exception:
-        return {"videos": {}, "days": {}}
+    return locks.read_json(p["index"], {"videos": {}, "days": {}})
 
 
-def save(p, idx):
-    tmp = p["index"] + ".tmp"
-    json.dump(idx, open(tmp, "w"), indent=1)
-    os.replace(tmp, p["index"])
+def update(p, fn):
+    """Change the index under a lock: Stories and cutting write it at the same time."""
+    return locks.update_json(p["index"], fn, {"videos": {}, "days": {}}, indent=1)
 
 
 def today():
@@ -133,7 +130,10 @@ def rally_clips(p, name):
 
 def run(p, args, what):
     log(p, f"-> {what}")
+    locks.note("detect", what)                          # shown to anyone waiting for this job
     r = subprocess.run(args, cwd=HERE)
+    if r.returncode == locks.BUSY:
+        return False
     if r.returncode:
         log(p, f"   {what}: exit code {r.returncode} (will try again next run)")
     return r.returncode == 0
@@ -142,7 +142,10 @@ def run(p, args, what):
 # ---------------------------------------------------------------- process
 def cmd_process(cfg):
     p, s = paths(cfg), settings(cfg)
-    idx = load(p)
+    try:
+        os.nice(10)                                     # cutting takes hours: let posting have the CPU first
+    except OSError:
+        pass
     if not os.path.isdir(p["inputs"]):
         log(p, f"No inputs folder {p['inputs']}"); return
     files = sorted(f for f in os.listdir(p["inputs"])
@@ -151,29 +154,34 @@ def cmd_process(cfg):
     busy = [f for f in files if time.time() - os.path.getmtime(os.path.join(p["inputs"], f)) < 180]
     if busy:
         log(p, f"Still uploading: {', '.join(busy)}; waiting for the next run."); return
-    for f in files:
-        size = os.path.getsize(os.path.join(p["inputs"], f))
-        v = idx["videos"].get(f)
-        if v is None or v.get("size") != size or v.get("deleted"):
-            idx["videos"][f] = {"day": today(), "size": size, "added": dt.datetime.now().isoformat(timespec="seconds")}
-            log(p, f"New video for {today()}: {f} ({size / 1e9:.2f} GB)")
-    save(p, idx)
-    todo = [f for f in files if not idx["videos"][f].get("deleted")]
-    if not todo:
-        log(p, "Nothing in inputs."); return
+    sizes = {f: os.path.getsize(os.path.join(p["inputs"], f)) for f in files}
 
-    # 2. rallies, 3. plays (both skip videos they already did)
+    def add_new(idx):
+        new = []
+        for f, size in sizes.items():
+            v = idx["videos"].get(f)
+            if v is None or v.get("size") != size or v.get("deleted") not in (None, "kept"):
+                idx["videos"][f] = {"day": today(), "size": size, "added": dt.datetime.now().isoformat(timespec="seconds")}
+                new.append(f)
+            idx["days"].setdefault(idx["videos"][f]["day"], {})
+        return new
+    for f in update(p, add_new):
+        log(p, f"New video for {today()}: {f} ({sizes[f] / 1e9:.2f} GB)")
+    videos = load(p)["videos"]
+    todo = [f for f in files if not videos[f].get("deleted")]
+    if not todo:
+        log(p, "Nothing in inputs.")
+        check_rallies(cfg, p); return
+
+    # 2. best plays (skips videos already done)
     py = sys.executable
-    if any(not rallies_done(p, os.path.splitext(f)[0]) for f in todo):
-        run(p, ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh"), "--min-rally", s["MIN_RALLY"]],
-            "cutting rallies")
-    if any(not plays_done(p, f, idx["videos"][f]["size"]) for f in todo):
+    if any(not plays_done(p, f, sizes[f]) for f in todo):
         run(p, [py, os.path.join(HERE, "best_plays.py")], "cutting best plays")
 
-    # 4. rank today's rallies for the Stories (results are cached and reused for Reels)
-    rank_day_rallies(cfg, p, idx, s)
+    # 3. all game-day Stories, right away
+    run(p, [py, os.path.join(HERE, "daily.py"), "post-story"], "game-day Stories")
 
-    # 5. full videos to YouTube (one call = one upload; daily limit is in yt_posts.py)
+    # 4. full videos to YouTube (one call = one upload; daily limit is in yt_posts.py)
     def pending():
         return [f for f in todo if os.path.exists(os.path.join(p["inputs"], f)) and not youtube_done(p, f)]
     for _ in range(len(pending())):
@@ -181,158 +189,167 @@ def cmd_process(cfg):
         if not n or not run(p, [py, os.path.join(HERE, "yt_posts.py"), "post-video"], "YouTube upload"):
             break
         if len(pending()) >= n:
-            break                                   # daily limit reached: the rest go next run
+            break                                       # daily limit reached: the rest go next run
+
+    # 5. rallies for the Reels and Shorts
+    if any(not rallies_done(p, os.path.splitext(f)[0]) for f in todo):
+        run(p, ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh"), "--min-rally", s["MIN_RALLY"]],
+            "cutting rallies")
 
     # 6. delete videos that are fully done
-    idx = load(p)
-    for f in todo:
-        fp = os.path.join(p["inputs"], f)
-        v = idx["videos"][f]
-        name = os.path.splitext(f)[0]
-        v["rallies"] = rallies_done(p, name)
-        v["plays"] = plays_done(p, f, v["size"])
-        v["youtube"] = youtube_done(p, f)
-        if v["rallies"] and v["plays"] and v["youtube"] and os.path.exists(fp):
-            if s["DELETE_INPUTS"] == "1":
-                os.remove(fp)
-                v["deleted"] = dt.datetime.now().isoformat(timespec="seconds")
-                log(p, f"Done with {f}: rallies, plays and YouTube finished -> deleted from inputs")
-            else:
-                v["deleted"] = "kept"
-                log(p, f"Done with {f} (DELETE_INPUTS=0: kept in inputs)")
-    save(p, idx)
+    def finish(idx):
+        for f in todo:
+            fp, v = os.path.join(p["inputs"], f), idx["videos"][f]
+            v["plays"] = plays_done(p, f, v["size"])
+            v["youtube"] = youtube_done(p, f)
+            v["rallies"] = rallies_done(p, os.path.splitext(f)[0])
+            if v["rallies"] and v["plays"] and v["youtube"] and os.path.exists(fp):
+                if s["DELETE_INPUTS"] == "1":
+                    os.remove(fp)
+                    v["deleted"] = dt.datetime.now().isoformat(timespec="seconds")
+                    log(p, f"Done with {f}: plays, YouTube and rallies finished -> deleted from inputs")
+                else:
+                    v["deleted"] = "kept"
+                    log(p, f"Done with {f} (DELETE_INPUTS=0: kept in inputs)")
+    update(p, finish)
+    check_rallies(cfg, p)
 
 
-def rank_day_rallies(cfg, p, idx, s):
-    """For each game day still within its Stories window: best play of every rally, ranked."""
-    d = ig.dirs(cfg)
-    for day in sorted({v["day"] for v in idx["videos"].values()}):
-        if day < (dt.date.today() - dt.timedelta(days=1)).isoformat():
-            continue                                # older days: their Stories are over
-        dinfo = idx["days"].setdefault(day, {"ranked": [], "posted": []})
-        names = [os.path.splitext(f)[0] for f, v in idx["videos"].items() if v["day"] == day]
-        have = {r["clip"] for r in dinfo["ranked"]}
-        clips = [c for n in names for c in rally_clips(p, n) if os.path.basename(c) not in have]
-        if not clips:
-            continue
-        log(p, f"Checking {len(clips)} rally clip(s) of {day} for real plays (for today's Stories)")
-        for c in clips:
-            plays = ig.clip_plays(cfg, d, c)
-            if plays is None:
-                log(p, "   pose detector missing: python3 -m pip install --user ultralytics"); return
-            dinfo["ranked"].append({"clip": os.path.basename(c), "play": plays[0] if plays else None})
-            save(p, idx)
-        dinfo["ranked"].sort(key=lambda r: -(r["play"]["score"] if r["play"] else -1))
-        top = [r for r in dinfo["ranked"] if r["play"]][:int(s["DAY_STORIES"])]
-        log(p, f"   best of {day}: " + (", ".join(f"{r['clip']} ({r['play']['kind']})" for r in top) or "no real plays"))
-        save(p, idx)
-
-
-# ---------------------------------------------------------------- Stories
-def find_clip(p, clip):
-    for sub in ("inprogress", "posted"):
-        fp = os.path.join(p["out"], sub, clip)
-        if os.path.exists(fp):
-            return fp
-    return None
-
-
-def cmd_post_story(cfg, preview=False, now=False):
-    """preview: build the next Story only (no posting).  now: ignore STORY_GAP_MINUTES."""
-    p, s = paths(cfg), settings(cfg)
-    d = ig.dirs(cfg)
-    if not preview and not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
-        sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {ig.CONFIG_FILE}")
-    if not preview and ig.is_paused(d):
+def check_rallies(cfg, p):
+    """Find the real plays in new rally clips now, so posting a Reel later is quick (cached per clip)."""
+    d, idx = ig.dirs(cfg), load(p)
+    since = (dt.date.today() - dt.timedelta(days=1)).isoformat()
+    names = [os.path.splitext(f)[0] for f, v in idx["videos"].items() if v["day"] >= since]
+    done = locks.read_json(os.path.join(d["work"], "clip_plays.json"))
+    import best_plays
+    clips = [c for n in names for c in rally_clips(p, n) if os.path.dirname(c).endswith("inprogress")
+             and f"{os.path.basename(c)}:{os.path.getsize(c)}#r{best_plays.RULES}" not in done]
+    if not clips:
         return
-    idx = load(p)
-    n = int(s["DAY_STORIES"])
-    # the newest game day that still has Stories to go (today, or yesterday's late upload)
-    for day in sorted(idx["days"], reverse=True):
-        if day < (dt.date.today() - dt.timedelta(days=1)).isoformat():
-            break
-        dinfo = idx["days"][day]
-        top = [r for r in dinfo["ranked"] if r["play"]][:n]
-        left = [r for r in top if r["clip"] not in dinfo["posted"]]
-        if not left:
-            continue
-        last = dinfo.get("last_story_at")
-        if last and not (preview or now) and time.time() - dt.datetime.fromisoformat(last).timestamp() < float(s["STORY_GAP_MINUTES"]) * 60:
-            log(p, f"Story: next one later (last at {last[11:16]})"); return
-        r = left[0]
-        clip = find_clip(p, r["clip"])
-        if not clip:
-            dinfo["posted"].append(r["clip"]); save(p, idx); continue
-        wd = os.path.join(d["work"], "_day_stories", os.path.splitext(r["clip"])[0])
-        os.makedirs(wd, exist_ok=True)
-        meta = {"reel": os.path.join(wd, "reel.mp4")}
-        play = r["play"]
-        if preview:
-            out = ig.build_rally_story(cfg, d, clip, meta, play, 0)
-            print(f"Next Story ({len(dinfo['posted']) + 1}/{len(top)} of {day}): {play['kind']} in {r['clip']} "
-                  f"at {play['t']:.1f}s\nPreview: {out}")
-            return
-        log(p, f"Story {len(dinfo['posted']) + 1}/{len(top)} of {day}: {play['kind']} in {r['clip']} at {play['t']:.1f}s")
-        try:
-            sid, _ = ig.publish_story(cfg, ig.build_rally_story(cfg, d, clip, meta, play, 0))
-        except Exception as e:
-            log(p, f"   Story FAILED: {e}"); ig.logutil.error(os.path.dirname(p["log"]), "game-day Story", e); log(p, "      full details: logs/errors.log")
-            ig.on_fail(d, e)
-            sys.exit(1)
-        dinfo["posted"].append(r["clip"])
-        dinfo["last_story_at"] = dt.datetime.now().isoformat(timespec="seconds")
-        dinfo.setdefault("story_ids", {})[r["clip"]] = sid
-        save(p, idx)
-        log(p, f"   posted ({sid})")
-        return
-    (print if preview else lambda m: log(p, m))("Story: none due (no new game day, or today's best plays are all posted).")
+    log(p, f"Checking {len(clips)} new rally clip(s) for real plays (for their Reel Stories and covers)")
+    locks.note("detect", "checking rallies for plays")
+    for c in clips:
+        if os.path.exists(c) and ig.clip_plays(cfg, d, c) is None:
+            log(p, "   pose detector missing: python3 -m pip install --user ultralytics"); return
 
-# ---------------------------------------------------------------- player Stories
-def day_players(cfg, p, idx, day, s):
-    """[(key, name, [play clip paths best first], best score)] for a game day, best player first.
-    None while the day's plays are still being cut (so a player's Story has all their plays)."""
-    vids = {os.path.splitext(f)[0]: v for f, v in idx["videos"].items() if v["day"] == day}
-    if not vids or any(not plays_done(p, f, v["size"]) for f, v in idx["videos"].items() if v["day"] == day):
+
+# ---------------------------------------------------------------- game-day Stories
+def _score(meta):
+    return float(meta.get("score", 0))
+
+
+def day_clips(p, idx, day):
+    """{clip name: (path, details)} of a game day's best plays. None while they are still being cut."""
+    vids = {f: v for f, v in idx["videos"].items() if v["day"] == day}
+    if not vids or any(not v.get("deleted") and not plays_done(p, f, v["size"]) for f, v in vids.items()):
         return None
-    base = os.path.join(p["out"], "plays")
-    clips = {}
+    stems, out = {os.path.splitext(f)[0] for f in vids}, {}
     for sub in ("posted", "inprogress"):
-        for f in glob.glob(os.path.join(base, sub, "*_play_*.mp4")):
+        for f in glob.glob(os.path.join(p["out"], "plays", sub, "*_play_*.mp4")):
             n = os.path.basename(f)
-            if n.split("_play_")[0] in vids:
-                clips[n] = f
+            m = locks.read_json(f[:-4] + ".json")
+            if n.split("_play_")[0] in stems and not m.get("need_ball"):      # need_ball = old "standing hit"
+                out[n] = (f, m)
+    return out
 
-    def score(n):
-        try:
-            return float(json.load(open(clips[n][:-4] + ".json")).get("score", 0))
-        except Exception:
-            return 0.0
 
-    groups, placed = [], set()
-    pdir = os.path.join(base, "players")
-    for g in sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []:
-        gd = os.path.join(pdir, g)
+def plan_stories(p, clips, room, k):
+    """Split plays into at most `room` Stories of at most `k` plays: [{key, name, plays}], best first.
+    1. one Story per player folder (play_groups.py)
+    2. too many? join the two players whose outfits look most alike, again and again
+    3. still too many? the best ones keep their own Story; the best plays of the rest share the last"""
+    if room <= 0 or not clips:
+        return []
+    import play_groups
+    sc = lambda n: _score(clips[n][1])
+    base, groups, placed = os.path.join(p["out"], "plays", "players"), [], set()
+    sigs = {n: v.get("sig") for n, v in locks.read_json(os.path.join(base, ".signatures.json")).items()}
+    for g in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+        gd = os.path.join(base, g)
         if g.startswith(".") or g == "unknown" or not os.path.isdir(gd):
             continue
-        mine = sorted((n for n in os.listdir(gd) if n in clips), key=lambda n: -score(n))
+        mine = [n for n in os.listdir(gd) if n in clips and n not in placed]
         if mine:
-            name = "" if re.match(r"^\d{4}-\d\d-\d\d_player_\d+$", g) else g.replace("_", " ")
-            groups.append((g, name, mine))
+            auto = bool(play_groups.AUTO.match(g))
+            groups.append({"key": g, "name": "" if auto else g.replace("_", " "), "plays": mine})
             placed.update(mine)
-    rest = sorted((n for n in clips if n not in placed), key=lambda n: -score(n))
-    k = int(s["PLAYER_STORY_PLAYS"])
-    for i in range(0, len(rest), k):                           # plays with no clear player: a few per Story
-        groups.append((f"more:{rest[i]}", "", rest[i:i + k]))
-    out = [(key, name, [clips[n] for n in ns[:k]], score(ns[0])) for key, name, ns in groups]
-    return sorted(out, key=lambda g: -g[3])
+    rest = [n for n in clips if n not in placed]
+
+    def total():
+        return len(groups) + (1 if rest else 0)
+
+    def far(a, b):
+        ds = [play_groups.dist(sigs[x], sigs[y]) for x in a["plays"] for y in b["plays"] if sigs.get(x) and sigs.get(y)]
+        return sum(ds) / len(ds) if ds else 1.0
+    while total() > room:                               # folders you named yourself are never joined
+        pairs = [(far(a, b), i, j) for i, a in enumerate(groups) for j, b in enumerate(groups)
+                 if i < j and not a["name"] and not b["name"]]
+        dist, i, j = min(pairs, default=(1.0, 0, 0))
+        if dist > 0.40:
+            break
+        groups[i]["plays"] += groups.pop(j)["plays"]
+    for g in groups:
+        g["plays"].sort(key=lambda n: -sc(n))
+    groups.sort(key=lambda g: -sc(g["plays"][0]))
+    if total() > room:
+        rest += [n for g in groups[room - 1:] for n in g["plays"]]
+        groups = groups[:room - 1]
+    if rest:
+        rest.sort(key=lambda n: -sc(n))
+        groups.append({"key": "more", "name": "", "plays": rest})
+    for g in groups:
+        g["plays"] = g["plays"][:k]
+        g["score"] = round(sc(g["plays"][0]), 2)
+    return groups
 
 
-def build_player_story(cfg, d, key, name, plays, wd):
+def day_stories(p, day, s, save=True):
+    """The game day's Stories: posted ones and the ones to go. Planned once; planned again only when
+    plays were added (another video the same day), and never more than DAY_STORY_MAX in total."""
+    clips = day_clips(p, load(p), day)
+    if clips is None:
+        return None
+
+    def plan(idx):
+        di = idx["days"].setdefault(day, {})
+        old = di.get("stories")
+        if old is None:                                 # game day started before this version
+            old, seen = [], []
+            pdir = os.path.join(p["out"], "plays", "players")
+            for key in di.get("players_posted", []):
+                plays = [key[5:]] if key.startswith("more:") else \
+                    [n for n in (os.listdir(os.path.join(pdir, key)) if os.path.isdir(os.path.join(pdir, key)) else [])
+                     if n.endswith(".mp4")]
+                old.append({"key": key, "name": "", "plays": plays, "score": 0,
+                            "id": di.get("story_ids", {}).get(key), "at": di.get("story_at", {}).get(key, day)})
+                seen += plays
+            di["seen"] = seen
+        elif set(clips) <= set(di.get("seen", [])):
+            return old
+        done = [g for g in old if g.get("at")]
+        again = {n for g in old if not g.get("at") for n in g["plays"]}
+        pool = {n: c for n, c in clips.items() if n in again or n not in di.get("seen", [])}
+        if not done:
+            pool = clips
+        new = plan_stories(p, pool, int(s["DAY_STORY_MAX"]) - len(done), int(s["PLAYER_STORY_PLAYS"]))
+        keys = {g["key"] for g in done}
+        for g in new:
+            while g["key"] in keys:
+                g["key"] += "_b"
+            keys.add(g["key"])
+        di["seen"], di["stories"] = sorted(set(di.get("seen", [])) | set(clips)), done + new
+        return di["stories"]
+    return update(p, plan) if save else plan(load(p))
+
+
+def build_player_story(cfg, d, plays, wd):
     """Each play as a play Story (framed on the player, label, slow replay), joined into one Story."""
-    os.makedirs(wd, exist_ok=True)
-    out = os.path.join(wd, "story.mp4")
-    if os.path.exists(out):
-        return out
+    out = os.path.join(wd, "story_0.mp4")
+    mark = os.path.join(wd, "plays.json")
+    want = [f"{os.path.basename(c)}:{os.path.getsize(c)}" for c in plays]
+    if os.path.exists(out) and locks.read_json(mark, []) == want:
+        return out                                      # built before (a retry, or the preview)
+    shutil.rmtree(wd, ignore_errors=True); os.makedirs(wd)
     segs, total = [], 0.0
     for i, clip in enumerate(plays):
         seg = os.path.join(wd, f"seg_{i}.mp4")
@@ -343,66 +360,137 @@ def build_player_story(cfg, d, key, name, plays, wd):
                   "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-shortest", tmp)
             os.replace(tmp, seg)
         sd = ig.probe(cfg, seg)[0]
-        if segs and total + sd > 58:                           # Instagram Stories: 60 s at most
+        if segs and total + sd > 58:                    # Instagram Stories: 60 s at most
             break
         segs.append(seg); total += sd
+    tmp = os.path.join(wd, "joined.mp4")
     if len(segs) == 1:
-        os.replace(segs[0], out); return out
-    lst = os.path.join(wd, "list.txt")
-    open(lst, "w").write("".join(f"file '{x}'\n" for x in segs))
-    ig.ff(cfg, "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", "-movflags", "+faststart", out)
+        os.replace(segs[0], tmp)
+    else:
+        lst = os.path.join(wd, "list.txt")
+        open(lst, "w").write("".join(f"file '{x}'\n" for x in segs))
+        ig.ff(cfg, "-f", "concat", "-safe", "0", "-i", lst, "-c", "copy", "-movflags", "+faststart", tmp)
+    os.replace(tmp, out)
+    json.dump(want, open(mark, "w"))
+    for x in segs:
+        os.path.exists(x) and os.remove(x)
     return out
 
 
-def cmd_post_player_story(cfg, preview=False, now=False):
+def recent_days(idx, s):
+    oldest = (dt.date.today() - dt.timedelta(days=int(s["DAY_STORY_DAYS"]) - 1)).isoformat()
+    days = {v["day"] for v in idx["videos"].values()} | set(idx["days"])
+    return sorted((x for x in days if x >= oldest), reverse=True)
+
+
+def _kinds(g):
+    return ", ".join(n.rsplit("_", 1)[1][:-4] for n in g["plays"])
+
+
+def cmd_post_stories(cfg, preview=False, now=False):
     p, s = paths(cfg), settings(cfg)
     d = ig.dirs(cfg)
     if not preview and not (cfg["IG_USER_ID"] and cfg["IG_ACCESS_TOKEN"]):
         sys.exit(f"Set IG_USER_ID and IG_ACCESS_TOKEN in {ig.CONFIG_FILE}")
     if not preview and ig.is_paused(d):
         return
-    idx = load(p)
-    last = max((v.get("last_story_at", "") for v in idx["days"].values()), default="")
-    if last and not (preview or now) and \
-            time.time() - dt.datetime.fromisoformat(last).timestamp() < float(s["STORY_GAP_MINUTES"]) * 60:
-        log(p, f"Player Story: next one later (last at {last[11:16]})"); return
-    oldest = (dt.date.today() - dt.timedelta(days=int(s["DAY_STORY_DAYS"]) - 1)).isoformat()
-    for day in sorted(idx["days"], reverse=True):              # newest game day first
-        if day < oldest:
-            break
-        dinfo = idx["days"][day]
-        groups = day_players(cfg, p, idx, day, s)
-        if groups is None:
-            log(p, f"Player Stories {day}: plays still being cut; waiting."); continue
-        done = dinfo.setdefault("players_posted", [])
-        left = [g for g in groups if g[0] not in done]
-        if not left:
+    wait = 3600 if preview or now else 0
+    try:
+        with locks.hold("story", "Game-day Stories", wait, lambda m: log(p, m)):
+            ok = _post_stories(cfg, p, s, d, preview, now)
+    except locks.Busy as e:
+        log(p, f"Game-day Stories: {e} is already on it.")
+        sys.exit(locks.BUSY)
+    if not ok:
+        sys.exit(1)
+
+
+def _post_stories(cfg, p, s, d, preview, now):
+    root = os.path.join(d["work"], "_player_stories")
+    path = lambda day, g: os.path.join(root, day, re.sub(r"[^\w.-]", "_", g["key"]))
+    ok, any_due = True, False
+    for day in recent_days(load(p), s):                 # newest game day first
+        stories = day_stories(p, day, s)
+        if stories is None:
+            log(p, f"Game-day Stories {day}: best plays are still being cut; they post right after."); continue
+        todo = [g for g in stories if not g.get("at") and g.get("fails", 0) < 3]
+        if not todo:
             continue
-        key, name, plays, _ = left[0]
-        num = len(done) + 1
-        wd = os.path.join(d["work"], "_player_stories", day, re.sub(r"[^\w.-]", "_", key))
-        who = name or ("player" if not key.startswith("more:") else "more plays")
-        kinds = ", ".join(os.path.basename(c).rsplit("_", 1)[1][:-4] for c in plays)
-        story = build_player_story(cfg, d, key, name, plays, wd)
+        any_due = True
+        names = {n: c[0] for n, c in day_clips(p, load(p), day).items()}
         if preview:
-            print(f"Next player Story ({num}/{len(groups)} of {day}): {key} ({who}): {kinds}\nPreview: {story}")
-            return
-        log(p, f"Player Story {num}/{len(groups)} of {day}: {key}: {len(plays)} play(s) ({kinds})")
-        try:
-            sid, _ = ig.publish_story(cfg, story)
-        except Exception as e:
-            log(p, f"   Story FAILED: {e}"); ig.logutil.error(os.path.dirname(p["log"]), "game-day Story", e); log(p, "      full details: logs/errors.log")
-            ig.on_fail(d, e)
-            sys.exit(1)
-        done.append(key)
-        dinfo.setdefault("story_at", {})[key] = dt.datetime.now().isoformat(timespec="seconds")
-        dinfo["last_story_at"] = dt.datetime.now().isoformat(timespec="seconds")
-        dinfo.setdefault("story_ids", {})[key] = sid
-        save(p, idx)
-        shutil.rmtree(wd, ignore_errors=True)
-        log(p, f"   posted ({sid}); {len(left) - 1} player Story(s) of {day} left")
+            g = todo[0]
+            out = build_player_story(cfg, d, [names[n] for n in g["plays"] if n in names], path(day, g))
+            print(f"{len(stories)} Stories for {day}, {len(todo)} still to post, all at once:")
+            for i, x in enumerate(stories, 1):
+                print(f"  {i}. {x['name'] or x['key']}: {_kinds(x)}{'  (posted)' if x.get('at') else ''}")
+            print(f"First one, {g['name'] or g['key']}: {out}")
+            return True
+
+        # build everything first: this is the slow part and Instagram stays free for Reels
+        log(p, f"Game-day Stories {day}: building {len(todo)} (of {len(stories)}), then posting them together")
+        ready = []
+        for g in todo:
+            try:
+                plays = [names[n] for n in g["plays"] if n in names]
+                if not plays:
+                    raise RuntimeError("its clips were deleted")
+                ready.append((g, build_player_story(cfg, d, plays, path(day, g))))
+            except Exception as e:
+                ok = False
+                _story_failed(p, day, g, "build", e)
+        lo, hi = (int(x) for x in s["DAY_STORY_HOURS"].split("-"))
+        if not now and not lo <= dt.datetime.now().hour < hi:
+            log(p, f"   {len(ready)} Stories are ready; they go up at {lo}:00 (DAY_STORY_HOURS={s['DAY_STORY_HOURS']})")
+            return ok
+        for i, (g, story) in enumerate(ready):
+            if ig.is_paused(d):
+                return False
+            try:
+                with locks.hold("ig", "Posting a game-day Story", ig.LOCK_WAIT, lambda m: log(p, m)):
+                    sid, _ = ig.publish_story(cfg, story)
+            except locks.Busy as e:
+                log(p, f"   gave up waiting for {e}; the rest try again in a few minutes"); return False
+            except Exception as e:
+                ok = False
+                _story_failed(p, day, g, "post", e)
+                ig.on_fail(d, e)
+                continue
+
+            def mark(idx):
+                di, at = idx["days"][day], dt.datetime.now().isoformat(timespec="seconds")
+                for x in di["stories"]:
+                    if x["key"] == g["key"]:
+                        x.update(at=at, id=sid)
+                di.setdefault("story_at", {})[g["key"]] = at
+            update(p, mark)
+            shutil.rmtree(os.path.dirname(story), ignore_errors=True)
+            log(p, f"   {i + 1}/{len(ready)} posted: {g['name'] or g['key']} ({_kinds(g)})  id {sid}")
+            if i < len(ready) - 1:
+                time.sleep(STORY_PAUSE)                 # a Reel that is waiting gets its turn here
+    if not any_due and ok:
+        (print if preview else lambda m: log(p, m))("Game-day Stories: nothing waiting.")
+    for x in os.listdir(root) if os.path.isdir(root) else []:
+        if x not in recent_days(load(p), s):
+            shutil.rmtree(os.path.join(root, x), ignore_errors=True)
+    return ok
+
+
+STORY_PAUSE = 8
+
+
+def _story_failed(p, day, g, what, e):
+    log(p, f"   {g['name'] or g['key']}: {what} FAILED: {e}")
+    ig.logutil.error(os.path.dirname(p["log"]), "game-day Story", e, {"day": day, "story": g["key"], "plays": _kinds(g)})
+    log(p, "      full details: logs/errors.log")
+    if what == "post" and not ig._media_error(e):       # access / rate limit problems are not this Story's fault
         return
-    (print if preview else lambda m: log(p, m))("Player Story: none due (no new game day, or all players posted).")
+
+    def count(idx):
+        for x in idx["days"][day]["stories"]:
+            if x["key"] == g["key"]:
+                x["fails"] = x.get("fails", 0) + 1
+    update(p, count)
 
 
 # ---------------------------------------------------------------- status
@@ -416,16 +504,21 @@ def cmd_status(cfg):
         marks = (f"rallies {'yes' if rallies_done(p, name) else 'no '}  plays {'yes' if plays_done(p, f, v['size']) else 'no '}  "
                  f"youtube {'yes' if youtube_done(p, f) else 'no '}")
         print(f"  {v['day']}  {f:22s} {marks}  {'in inputs' if here else 'deleted'}")
-    for day, dinfo in sorted(idx["days"].items())[-5:]:
-        top = [r for r in dinfo["ranked"] if r["play"]]
-        if settings(cfg)["DAY_STORY_MODE"] == "players":
-            g = day_players(cfg, p, idx, day, settings(cfg))
-            print(f"  Player Stories {day}: {len(dinfo.get('players_posted', []))} posted of "
-                  + ("? (plays still being cut)" if g is None else f"{len(g)}: " + ", ".join(
-                      f"{k}{' (posted)' if k in dinfo.get('players_posted', []) else ''} [{len(c)}]" for k, _, c, _ in g)))
-        else:
-            print(f"  Stories {day}: {len(dinfo['posted'])} posted; best rallies: "
-                  + ", ".join(f"{r['clip']} ({r['play']['kind']})" for r in top[:3]))
+    for day in sorted(recent_days(idx, settings(cfg))):
+        st = day_stories(p, day, settings(cfg), save=False)
+        if st is None:
+            print(f"  Stories {day}: best plays still being cut"); continue
+        print(f"  Stories {day}: {sum(1 for g in st if g.get('at'))} posted of {len(st)}")
+        for i, g in enumerate(st, 1):
+            print(f"     {i}. {g['name'] or g['key']}: {_kinds(g)}  " + (
+                f"(posted {g['at'][11:16]})" if g.get("at") else "(gave up after 3 tries)" if g.get("fails", 0) >= 3 else "(waiting)"))
+    for name in ("detect", "story", "ig", "carousel", "yt", "ytvideo"):
+        try:
+            locks.acquire(name, "status").close(); os.remove(locks.path(name) + ".who")
+        except locks.Busy as e:
+            print(f"  Running now: {e}")
+        except OSError:
+            pass
 
 
 def main():
@@ -434,9 +527,7 @@ def main():
     if cmd == "process":
         cmd_process(cfg)
     elif cmd in ("post-story", "preview-story"):
-        players = settings(cfg)["DAY_STORY_MODE"] == "players"
-        fn = cmd_post_player_story if players else cmd_post_story
-        fn(cfg, preview=cmd == "preview-story", now="--now" in sys.argv)
+        cmd_post_stories(cfg, preview=cmd == "preview-story", now="--now" in sys.argv)
     elif cmd == "status":
         cmd_status(cfg)
     else:

@@ -3,26 +3,27 @@
 # 3-day cycle: 30 Reels (each with its Story) + 30 Shorts + game-day Stories + 1 photo carousel
 SN=/app/socialnetwork
 L=/app/artifacts/volleyball/outputs/logs
-K=/app/artifacts/volleyball/outputs/.locks
+# Jobs lock themselves (locks.py): they wait for each other, say who they wait for, and a lock
+# disappears with its job, so a restart never leaves anything stuck.
 
-# Game day: every 30 min look at inputs/ -> cut rallies + best plays, upload the full video
-# to YouTube, delete it from inputs/ once all three are done
-*/30 * * * * flock -n $K/detect.lock python3 $SN/daily.py process >> $L/daily_cron.log 2>&1
-# Game-day Stories every hour: one per player of the game day, all their plays in one Story
-10 7-23 * * * python3 $SN/daily.py post-story >> $L/daily_cron.log 2>&1
+# Game day, every 30 min look at inputs/: best plays -> all game-day Stories at once -> full video
+# to YouTube -> rallies for Reels/Shorts -> delete the video from inputs/
+*/30 * * * * python3 $SN/locks.py run detect --what "Game day" -- python3 $SN/daily.py process >> $L/daily_cron.log 2>&1
+# Game-day Stories that are ready but not up yet (finished at night, or a post failed): all at once
+10,40 7-22 * * * python3 $SN/daily.py post-story >> $L/daily_cron.log 2>&1
 # Reel Stories: ~2 h before each Reel (5 min early so they never collide), that Reel's best play
-25 5,10,15,16,17,18,19 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
-55 6,8,12 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
+25 5,10,15,16,17,18,19 * * * python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
+55 6,8,12 * * * python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
 # Instagram token: renew it (Instagram Login) or warn 10 days before it runs out
 45 4 * * * python3 $SN/ig_reels.py check-token >> $L/ig_reels.log 2>&1
 50 4 * * * python3 $SN/yt_posts.py check-token >> $L/youtube.log 2>&1
 # Instagram Reels: 10 a day at peak Instagram hours (morning, lunch, and the 5:30-9:30 PM evening peak)
 # 7:30, 9:00, 11:00, 12:30, 3:00, 5:30, 6:30, 7:30, 8:30, 9:30 PM
-30 7,12,17,18,19,20,21 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-next --scheduled >> $L/ig_reels.log 2>&1
-0 9,11,15 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-next --scheduled >> $L/ig_reels.log 2>&1
+30 7,12,17,18,19,20,21 * * * python3 $SN/ig_reels.py post-next --scheduled >> $L/ig_reels.log 2>&1
+0 9,11,15 * * * python3 $SN/ig_reels.py post-next --scheduled >> $L/ig_reels.log 2>&1
 # Photo carousel (dives + smashes): posts once every 3 days (CAROUSEL_EVERY_DAYS)
 # 12:05 PM (lunch peak); if that fails it tries again at 6:05 and 8:05 PM (only posts if still due)
-5 12,18,20 * * * flock -w 1200 $K/ig.lock python3 $SN/ig_reels.py post-carousel --scheduled --if-due >> $L/ig_reels.log 2>&1
+5 12,18,20 * * * python3 $SN/ig_reels.py post-carousel --scheduled --if-due >> $L/ig_reels.log 2>&1
 # YouTube Shorts: 10 a day, 15 min after each Reel
-45 7,12,17,18,19,20,21 * * * flock -n $K/yt.lock python3 $SN/yt_posts.py post-short >> $L/youtube.log 2>&1
-15 9,11,15 * * * flock -n $K/yt.lock python3 $SN/yt_posts.py post-short >> $L/youtube.log 2>&1
+45 7,12,17,18,19,20,21 * * * python3 $SN/locks.py run yt --wait 1500 --what "YouTube Short" -- python3 $SN/yt_posts.py post-short >> $L/youtube.log 2>&1
+15 9,11,15 * * * python3 $SN/locks.py run yt --wait 1500 --what "YouTube Short" -- python3 $SN/yt_posts.py post-short >> $L/youtube.log 2>&1
