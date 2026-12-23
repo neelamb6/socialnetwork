@@ -2722,6 +2722,12 @@ def plays_dirs(cfg):
     return a, b
 
 
+def wide_clip(clip):
+    """The landscape original of an upright best-play clip (the player box is measured on it)."""
+    w = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(clip))), ".wide", os.path.basename(clip))
+    return w if os.path.exists(w) else clip
+
+
 def plays_queue(cfg):
     a, _ = plays_dirs(cfg)
     return sorted((os.path.join(a, n) for n in os.listdir(a) if n.endswith(".mp4") and not n.startswith(".")),
@@ -2734,6 +2740,7 @@ def build_play_story(cfg, d, clip, out):
     meta_p = os.path.splitext(clip)[0] + ".json"
     pm = json.load(open(meta_p)) if os.path.exists(meta_p) else {}
     kind = pm.get("kind", "hit")
+    clip = wide_clip(clip)
     dur, w, h = probe(cfg, clip)
     side = min(w, h)
     box = pm.get("box") or [0.4, 0.3, 0.6, 0.9]

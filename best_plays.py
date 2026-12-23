@@ -33,6 +33,9 @@ Usage
 Settings (env or ig_config.env): PLAYS_PER_VIDEO=6  PLAY_MIN_SCORE=2.0  PLAY_DIG_MIN=2.4  PLAY_PRE=3.0  PLAY_POST=2.5
   PLAY_NEED_SAVE=0   keep dives/digs even when the ball wasn't saved
   PLAY_NEED_CONTACT=0  skip the ball-contact check on smashes/blocks (faster)
+  PLAY_SHAPE=vertical  clips are cut upright (1080x1920) around the player and follow them through the play.
+                     landscape = the whole picture. The landscape original of each clip is kept in
+                     outputs/plays/.wide/ (Stories, player sorting and animated videos are made from it)
   PLAY_WORKERS=auto  videos scanned at the same time: up to 4, fewer if the machine has under 8 CPU
                      threads or little free memory. A number = exactly that many (1 = one by one)
   PLAY_GROUPS=0      don't sort the clips into per-player folders (plays/players/)
@@ -45,7 +48,7 @@ import ig_reels as ig
 
 SET = {"PLAYS_PER_VIDEO": "6", "PLAY_MIN_SCORE": "2.0", "PLAY_DIG_MIN": "2.4", "PLAY_PRE": "3.0", "PLAY_POST": "2.5",
        "PLAY_GAP": "6", "PLAY_CANDIDATES": "auto", "PLAY_NEED_SAVE": "1", "PLAY_NEED_CONTACT": "1",
-       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "PLAY_WORKERS": "auto", "INPUTS_DIR": ""}
+       "PLAY_GROUPS": "1", "PLAY_GROUP_DIST": "0.30", "PLAY_WORKERS": "auto", "PLAY_SHAPE": "vertical", "INPUTS_DIR": ""}
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
 RULES = 6          # bump when the play rules change: old videos are re-scored from the pose cache
@@ -502,7 +505,7 @@ def confirm_plays(cfg, s, v, key, windows, base, limit, gap=None):
     """Score the pose windows and keep only real plays: saved dives/digs, smashes and
     blocks with the ball checked. Best first."""
     gap = float(s["PLAY_GAP"]) if gap is None else gap
-    plays = [b for f in windows for b in score_window(f, 1280, 720)]
+    plays = [dict(b, _win=i) for i, f in enumerate(windows) for b in score_window(f, 1280, 720)]
     plays.sort(key=lambda p: -p["score"])
     save_p = os.path.join(base, ".save_cache.json")
     saves = jload(save_p)
@@ -555,7 +558,34 @@ def confirm_plays(cfg, s, v, key, windows, base, limit, gap=None):
             keep.append(p)
         if len(keep) >= limit:
             break
+    for p in keep:
+        p["path"] = follow(windows[p.pop("_win")], p)
     return keep
+
+
+def follow(frames, play, W=1280):
+    """Where the player is during the play: [[seconds, middle of the player 0-1], ...]."""
+    if not frames:
+        return []
+    i = min(range(len(frames)), key=lambda k: abs(frames[k][0] - play["t"]))
+    cx = (play["box"][0] + play["box"][2]) / 2 * W
+    me = min(frames[i][1], key=lambda q: abs(q["cx"] - cx), default=None)
+    if me is None:
+        return []
+    path = {i: me["cx"]}
+    for step in (-1, 1):                                # outward from the hit, frame by frame
+        last, k, lost = me, i + step, 0
+        while 0 <= k < len(frames) and lost < 3:
+            reach = (0.35 + 0.2 * lost) * max(last["h"], 2.5 * last["torso"])
+            near = [q for q in frames[k][1] if abs(q["cx"] - last["cx"]) < reach
+                    and 0.7 < q["torso"] / last["torso"] < 1.43]
+            if near:
+                last = min(near, key=lambda q: abs(q["cx"] - last["cx"]) + abs(q["feet"] - last["feet"]) / 2)
+                path[k], lost = last["cx"], 0
+            else:
+                lost += 1
+            k += step
+    return [[round(frames[k][0], 2), round(x / W, 4)] for k, x in sorted(path.items())]
 
 
 def clip_plays(cfg, clip, limit=3):
@@ -585,15 +615,66 @@ def color_tags(cfg, path):
     return ["-colorspace", m[1], "-color_primaries", m[2], "-color_trc", m[3], "-color_range", "tv"] if m else []
 
 
-def cut(cfg, s, video, play, out):
+def wide_path(clip):
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(clip))), ".wide", os.path.basename(clip))
+
+
+def _pan(play, start, length, ratio):
+    """ffmpeg expression for the left edge of the upright crop, as part of the picture width:
+    a slow, smooth camera move that keeps the player in the middle. ratio = crop width / picture width."""
+    import math
+    mid = (play["box"][0] + play["box"][2]) / 2
+    pts = [(t - start, x) for t, x in play.get("path") or []] or [(play["t"] - start, mid)]
+
+    def at(t):                                          # player position, held before / after it is known
+        if t <= pts[0][0]:
+            return pts[0][1]
+        for (a, xa), (b, xb) in zip(pts, pts[1:]):
+            if t <= b:
+                return xa + (xb - xa) * (t - a) / max(b - a, 1e-6)
+        return pts[-1][1]
+    step, sig = 0.25, 0.45
+    raw = [at(k * step) for k in range(int(length / step) + 2)]
+    keys = []
+    for k in range(len(raw)):
+        ws = [math.exp(-((j - k) * step / sig) ** 2 / 2) for j in range(len(raw))]
+        x = sum(w * v for w, v in zip(ws, raw)) / sum(ws)
+        keys.append(min(max(x - ratio / 2, 0.0), 1 - ratio))
+    e = f"{keys[-1]:.5f}"
+    for k in range(len(keys) - 2, -1, -1):
+        e = f"if(lt(t,{(k + 1) * step:.2f}),{keys[k]:.5f}+{(keys[k + 1] - keys[k]) / step:.5f}*(t-{k * step:.2f}),{e})"
+    return e
+
+
+def cut_vertical(cfg, video, play, start, length, out):
+    """Upright 1080x1920 clip around the player, full height of the picture, colours untouched."""
+    _, w, h = ig.probe(cfg, video)
+    W = round(1920 * w / h / 2) * 2                     # enlarged first: the camera move is smoother
+    vf = f"scale={W}:1920:flags=lanczos,crop=1080:1920:x='iw*({_pan(play, start, length, 1080 / W)})':y=0,setsar=1"
+    ig.ff(cfg, "-ss", f"{start:.2f}", "-i", video, "-t", f"{length:.2f}", "-map", "0:v:0", "-map", "0:a:0?", "-vf", vf,
+          "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-pix_fmt", "yuv420p", *color_tags(cfg, video),
+          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out)
+
+
+def cut(cfg, s, video, play, out, shape="landscape"):
     pre, post = float(s["PLAY_PRE"]), float(s["PLAY_POST"])
     if play["kind"] == "dig":
         pre, post = pre - 0.5, post + 0.5                  # show where the hard ball came from... and the save
     st = max(0.0, play["t"] - pre)
+    final, tall = out, False
+    if shape == "vertical":
+        _, w, h = ig.probe(cfg, video)
+        tall = w / h > 0.6                              # filmed upright already: nothing to crop
+    if tall:
+        out = wide_path(final)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
     ig.ff(cfg, "-ss", f"{st:.2f}", "-i", video, "-t", f"{pre + post:.2f}", "-map", "0:v:0", "-map", "0:a:0?",
           "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", *color_tags(cfg, video),
           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out)
-    ig.ff(cfg, "-ss", f"{min(play['t'] - st, pre):.2f}", "-i", out, "-frames:v", "1", "-vf", "scale=640:-2",
+    if tall:
+        cut_vertical(cfg, video, play, st, pre + post, final)
+        out = final
+    ig.ff(cfg, "-ss", f"{min(play['t'] - st, pre):.2f}", "-i", out, "-frames:v", "1", "-vf", "scale=360:-2" if tall else "scale=640:-2",
           "-q:v", "3", os.path.splitext(out)[0] + ".jpg")
     meta = dict(play, source=os.path.basename(video), start=round(st, 2), moment=round(play["t"] - st, 2))
     json.dump(meta, open(os.path.splitext(out)[0] + ".json", "w"), indent=2)
@@ -633,13 +714,15 @@ def scan_video(cfg, s, v, only_list=False, force=False):
         for f in os.listdir(outdir):
             if f.startswith(name + "_play_") and f.endswith((".mp4", ".jpg", ".json")):
                 os.remove(os.path.join(outdir, f))
+                if f.endswith(".mp4") and os.path.exists(wide_path(os.path.join(outdir, f))):
+                    os.remove(wide_path(os.path.join(outdir, f)))
     for i, p in enumerate(keep, 1):
         out = os.path.join(outdir, f"{name}_play_{i:02d}_{p['kind']}.mp4")
         mm, ss = divmod(p["t"], 60)
         say(f"   {i:2d}. {p['kind']:5s} at {int(mm)}:{ss:04.1f}  score {p['score']:.2f}"
             + ("" if only_list else f"  -> {os.path.basename(out)}"))
         if not only_list:
-            cut(cfg, s, v, p, out)
+            cut(cfg, s, v, p, out, s["PLAY_SHAPE"])
     if not only_list:
         jset(os.path.join(base, ".scanned.json"), {key: {"plays": len(keep), "v": RULES}}, indent=2)
     return len(keep)
@@ -729,6 +812,10 @@ def main():
     else:
         for v in todo:
             scan_video(cfg, s, v, only_list, force)
+    wide = os.path.join(base, ".wide")
+    for f in os.listdir(wide) if os.path.isdir(wide) and not only_list else []:   # clips you deleted
+        if not any(os.path.exists(os.path.join(base, x, f)) for x in ("inprogress", "posted")):
+            os.remove(os.path.join(wide, f))
     if not only_list and s["PLAY_GROUPS"] != "0":
         try:
             import play_groups                             # same person's plays -> plays/players/<folder>

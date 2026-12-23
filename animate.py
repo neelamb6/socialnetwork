@@ -108,7 +108,7 @@ def candidates(cfg, idx):
 def start_frame(cfg, clip, m, out):
     """The frame just before contact, as the video shows it, at most 832 px wide (the model's size)."""
     t = max(0.0, float(m.get("moment", 1.5)) - float(cfg["ANIM_LEAD"]))
-    img = ig.still_frame(cfg, clip, t)
+    img = ig.still_frame(cfg, ig.wide_clip(clip), t)
     w, h = img.size
     s = min(1.0, 832 / max(w, h))
     img = img.resize((int(w * s) // 16 * 16, int(h * s) // 16 * 16))

@@ -266,7 +266,7 @@ def group(cfg, redo=False):
             continue
         meta = json.load(open(meta_p))
         try:
-            sg = signature(cfg, p, meta)
+            sg = signature(cfg, ig.wide_clip(p), meta)
         except Exception as e:
             say(f"   {n}: could not read the player ({e})")
             sg = None
@@ -300,7 +300,7 @@ def group(cfg, redo=False):
         if os.path.exists(jp):
             _link(jp, os.path.join(gd, n[:-4] + ".jpg"))
         if not os.path.exists(os.path.join(gd, "who.jpg")) and info and info.get("sig"):
-            who_jpg(cfg, clips[n], info["sig"], os.path.join(gd, "who.jpg"))
+            who_jpg(cfg, ig.wide_clip(clips[n]), info["sig"], os.path.join(gd, "who.jpg"))
         folders[g].append(n)
         say(f"   {n}  ->  players/{g}/")
 
