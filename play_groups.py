@@ -4,26 +4,28 @@ play_groups.py - put the play clips of the same person together in one folder.
 
   outputs/plays/players/2026-12-03_player_01/IMG_1325_play_02_smash.mp4  (+ who.jpg)
 
-How: for every clip in plays/inprogress and plays/posted it looks at the player in the clip
-(the box saved by best_plays.py) and records what they wear: shirt / bare skin colour and
-shorts colour, from the body-pose points. Clips from the same game day with the same outfit
-go in the same folder. Faces are too small/turned away in game footage, so outfits are used;
-that is why groups never mix different days (people change clothes).
-It is strict on purpose: when two outfits look only a bit alike (e.g. dark clothes under night
-lights) it makes a new folder instead of mixing people. Merge folders by moving the clips.
+How: the player of every clip in plays/inprogress and plays/posted is followed through the clip
+(people.py), and a small person re-identification model turns how they look (body, hair, clothes) into
+numbers that stay nearly the same in another game or light. The two most alike players are put
+together, then the next two, until nobody left is alike enough - so the order of the clips doesn't
+matter. Groups never mix different days (people change clothes; faces are too small in game footage).
 
 The folders hold hard links (no extra disk space). Posting still works from plays/inprogress.
   - Rename a folder (e.g. 2026-12-03_player_01 -> Sam): the name is kept, and new plays of
     the same person from that day keep going into "Sam".
   - Wrong person, or the same person split in two folders? Move the clip(s) into the right
     folder; they stay there, and new plays are compared with every clip in that folder.
+    Two numbered folders that turn out to be the same person are joined automatically;
+    folders you named are never joined with each other.
   - Clips where the player can't be seen well go to players/unknown/.
   - Delete a clip in inprogress and it disappears from the player folder on the next run.
 
 Usage
   python3 play_groups.py            # update the player folders
   python3 play_groups.py --redo     # forget all groups and sort everything again
-Settings (env or ig_config.env): PLAY_GROUP_DIST=0.30  (lower = stricter, more folders)
+Settings (env or ig_config.env)
+  PLAYER_MATCH=0.18   how different two clips of one person may look (lower = stricter, more folders)
+  PLAYERS_MAX=18      people playing on one day: with more folders than that, look-alikes are joined
 """
 import json, os, re, shutil, subprocess, sys, time
 
@@ -32,6 +34,7 @@ sys.path.insert(0, HERE)
 import ig_reels as ig
 
 AUTO = re.compile(r"^\d{4}-\d\d-\d\d_player_\d+$")
+SIG = 2                                                # bump when the looks are measured in a new way
 CLIP = re.compile(r"_play_\d+_[a-z]+\.mp4$")
 
 
@@ -103,8 +106,8 @@ def _masks(shape, x, y, c):
     return out
 
 
-def signature(cfg, clip, meta):
-    """outfit of the player in this clip: colour histograms per body part + a crop for who.jpg."""
+def _colours(cfg, clip, meta):
+    """without the recognition model: outfit of the player in this clip: colour histograms per body part + a crop for who.jpg."""
     import cv2
     import numpy as np
     pm = ig.pose_model()
@@ -144,16 +147,61 @@ def signature(cfg, clip, meta):
     return sig if sig["shirt"] is not None else None
 
 
+def signature(cfg, clip, meta):
+    """what the player of this clip looks like: {"emb": numbers, "crop": best view}, or outfit colours."""
+    import people
+    if not people.net():
+        return _colours(cfg, clip, meta)
+    trk = meta.get("track")
+    if not trk or not trk.get("emb"):
+        dur, _, _ = ig.probe(cfg, clip)
+        trk = people.track(cfg, clip, 0, dur, meta["moment"], meta["box"], ball=False)
+    return {"emb": trk["emb"], "crop": trk["crop"]} if trk and trk.get("emb") else None
+
+
 def dist(a, b):
-    """0 = same outfit, 1 = nothing alike (Hellinger distance over the body parts both show)."""
+    """0 = same looks. Same person: 0.05-0.2, different people: 0.25-0.6.
+    Colours only (no model): Hellinger distance over the body parts both show, on the same scale."""
     import numpy as np
+    if a.get("emb") and b.get("emb"):
+        return 1 - float(np.dot(a["emb"], b["emb"]))
     d = w = 0.0
     for k, wk in PARTS.items():
         p, q = a.get(k), b.get(k)
         if p and q and len(p) == len(q):
             d += wk * float(np.sqrt(max(0.0, 1 - np.sum(np.sqrt(np.array(p) * np.array(q))))))
             w += wk
-    return d / w if w else 1.0
+    return 0.6 * d / w if w else 1.0
+
+
+def cluster(groups, sig, thr, most, named=()):
+    """groups: {folder or new clip: [clips]} of one day. Join the two most alike groups (average over
+    all their clips) again and again: while under `thr`, and with more than `most` groups left also a
+    bit above it. Two folders with names are never joined."""
+    import numpy as np
+    keys = list(groups)
+    names = [n for k in keys for n in groups[k]]
+    at = {n: i for i, n in enumerate(names)}
+    D = np.array([[dist(sig[a], sig[b]) for b in names] for a in names])
+    G = {k: [at[n] for n in groups[k]] for k in keys}
+    M = {(a, b): D[np.ix_(G[a], G[b])].mean() for i, a in enumerate(keys) for b in keys[i + 1:]
+         if not (a in named and b in named)}
+    while M:
+        (a, b), d = min(M.items(), key=lambda x: x[1])
+        if d >= (thr if len(G) <= most else 1.5 * thr):
+            break
+        keep, gone = (a, b) if _rank(a, named) <= _rank(b, named) else (b, a)
+        G[keep] += G.pop(gone)
+        M = {k: v for k, v in M.items() if gone not in k and keep not in k}
+        for o in G:
+            if o != keep and not (o in named and keep in named):
+                M[(keep, o)] = D[np.ix_(G[keep], G[o])].mean()
+    return {k: [names[i] for i in v] for k, v in G.items()}
+
+
+def _rank(g, named):
+    """which folder name stays when two are joined: a person's name, then the lowest number, then new clips."""
+    return (0 if g in named else 1 if AUTO.match(g) else 2, g)
 
 
 def day_of(cfg, inputs, meta, clip):
@@ -209,7 +257,7 @@ def group(cfg, redo=False):
     os.makedirs(pdir, exist_ok=True)
     import best_plays
     st = best_plays.settings(cfg)
-    inputs, thr = st["INPUTS_DIR"], float(st["PLAY_GROUP_DIST"])
+    inputs, thr, most = st["INPUTS_DIR"], float(st["PLAYER_MATCH"]), int(st["PLAYERS_MAX"])
     sig_p = os.path.join(pdir, ".signatures.json")
     sigs = json.load(open(sig_p)) if os.path.exists(sig_p) and not redo else {}
 
@@ -252,14 +300,15 @@ def group(cfg, redo=False):
 
     placed = {n for v in folders.values() for n in v}
     todo = sorted(n for n in clips if n not in placed)
-    if not todo:
+    fresh = [n for n in clips if sigs.get(n, {}).get("v") != SIG or sigs[n].get("id") != ident(clips[n])]
+    if not todo and not fresh:
         _tidy(pdir)
         say("player folders up to date")
         return
-    say(f"sorting {len(todo)} new play(s) by player outfit...")
+    say(f"sorting {len(todo)} new play(s) by player ({len(fresh)} to look at)...")
     for n in sorted(clips):
         p = clips[n]
-        if n in sigs and sigs[n].get("id") == ident(p):
+        if n not in fresh:
             continue
         meta_p = p[:-4] + ".json"
         if not os.path.exists(meta_p):
@@ -270,39 +319,50 @@ def group(cfg, redo=False):
         except Exception as e:
             say(f"   {n}: could not read the player ({e})")
             sg = None
-        sigs[n] = {"id": ident(p), "sig": sg, "day": day_of(cfg, inputs, meta, p)}
+        sigs[n] = {"id": ident(p), "v": SIG, "sig": sg, "day": day_of(cfg, inputs, meta, p)}
         json.dump(sigs, open(sig_p, "w"))
 
+    good = {n: v["sig"] for n, v in sigs.items() if n in clips and v.get("sig")}
+    where, named = {n: g for g, v in folders.items() for n in v}, {g for g in folders if not AUTO.match(g)}
     for n in todo:
-        info = sigs.get(n)
-        if not info or not info.get("sig"):
-            g = "unknown"
-            folders.setdefault(g, [])
-        else:
-            day, best = info["day"], None
-            for g, members in folders.items():
-                same = [sigs[m]["sig"] for m in members if m in sigs and sigs[m].get("sig") and sigs[m]["day"] == day]
-                if not same:
-                    continue
-                d = sum(dist(info["sig"], o) for o in same) / len(same)      # average linkage
-                if d < thr and (best is None or d < best[0]):
-                    best = (d, g)
-            if best:
-                g = best[1]
-            else:
-                k = 1 + max([int(x.rsplit("_", 1)[1]) for x in folders if AUTO.match(x) and x.startswith(day)] or [0])
-                g = f"{day}_player_{k:02d}"
-                folders[g] = []
+        if n not in good:
+            where[n] = "unknown"
+    for day in sorted({sigs[n]["day"] for n in good}):
+        start = {}
+        for n in sorted(good):
+            if sigs[n]["day"] == day:                  # "unknown" was no choice of yours: sort it again
+                g = where.get(n)
+                start.setdefault(g if g and g != "unknown" else n, []).append(n)
+        num = max([int(x.rsplit("_", 1)[1]) for x in folders if AUTO.match(x) and x.startswith(day)] or [0])
+        for g, members in cluster(start, good, thr, most, named).items():
+            if g in clips:                             # a new person
+                num += 1
+                g = f"{day}_player_{num:02d}"
+            for n in members:
+                where[n] = g
+    before = {n: g for g, v in folders.items() for n in v}
+    for n in sorted(where):
+        g, was = where[n], before.get(n)
         gd = os.path.join(pdir, g)
+        if n not in clips or (g == was and os.path.exists(os.path.join(gd, n))):
+            continue
         os.makedirs(gd, exist_ok=True)
         _link(clips[n], os.path.join(gd, n))
         jp = clips[n][:-4] + ".jpg"
         if os.path.exists(jp):
             _link(jp, os.path.join(gd, n[:-4] + ".jpg"))
-        if not os.path.exists(os.path.join(gd, "who.jpg")) and info and info.get("sig"):
-            who_jpg(cfg, ig.wide_clip(clips[n]), info["sig"], os.path.join(gd, "who.jpg"))
-        folders[g].append(n)
-        say(f"   {n}  ->  players/{g}/")
+        for e in (".mp4", ".jpg") if was and was != g else ():
+            q = os.path.join(pdir, was, n[:-4] + e)
+            if os.path.exists(q):
+                os.remove(q)
+        say(f"   {n}  ->  players/{g}/" + (f"  (was {was})" if was and was != g else ""))
+    for g in sorted(set(where.values())):
+        pic, mine = os.path.join(pdir, g, "who.jpg"), [n for n in where if where[n] == g and n in good and n in clips]
+        if mine and not os.path.exists(pic):
+            who_jpg(cfg, ig.wide_clip(clips[mine[0]]), good[mine[0]], pic)
+    json.dump({n: v for n, v in sigs.items() if n in clips}, open(sig_p, "w"))
+    people_n = len({g for n, g in where.items() if n in clips and g != "unknown"})
+    say(f"{len(clips)} plays, {people_n} players")
 
     _tidy(pdir)
     say(f"Player folders in {pdir}  (rename a folder to the person's name; it is kept)")

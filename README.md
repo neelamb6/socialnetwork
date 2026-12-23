@@ -24,7 +24,7 @@ volleyball/
 | `ig_reels.py` | Instagram poster: Reels, highlight Stories, photo carousels, animated Reels, daily schedule |
 | `yt_posts.py` | YouTube poster: full videos from `inputs/`, Shorts from rally clips, daily schedule |
 | `best_plays.py` | Finds the best single plays (smash, block, dive, saved dig) in full input videos and cuts 5-6 s clips into `outputs/plays/inprogress/` |
-| `play_groups.py` | Sorts the play clips of the same person (by outfit, per game day) into `outputs/plays/players/<folder>/` |
+| `play_groups.py` | Sorts the play clips of the same person (player recognition, per game day) into `outputs/plays/players/<folder>/` |
 | `ig_titles.tar.gz` | Title graphics, unpacked automatically on first run |
 
 ## Quick start with make
@@ -92,17 +92,19 @@ the ball was not clearly seen are dropped. The best 6 per video are kept (`PLAYS
 jump, reach and ball speed. Delete any clip (and its .jpg/.json) you
 don't like before it posts.
 Plays of the same person are also sorted into `outputs/plays/players/<day>_player_01/` (hard
-links, no extra space, posting is unchanged), each with a `who.jpg` crop of the player. It goes by
-outfit (shirt/skin, shorts, sleeves, cap/hair) within one game day, because faces are too small in
-game footage. It's strict: if unsure it makes a new folder rather than mixing people.
+links, no extra space, posting is unchanged), each with a `who.jpg` crop of the player. A small person
+re-identification model (`people.py`, runs on the CPU) compares body, hair and clothes, so one person stays in one
+folder across games and changing light. Per game day only: people change clothes, and faces are too small.
 - Rename a folder to the person's name (`Sam`) and later plays that day keep going there.
 - Same person in two folders, or a wrong one? Move the clips; the tool learns from the folder.
 - `make plays-group` runs it by hand (it also runs after `make plays`); `PLAY_GROUPS=0` turns it off;
-  `PLAY_GROUP_DIST=0.30` (higher = fewer, bigger folders).
+  `PLAYER_MATCH=0.18` (higher = fewer, bigger folders), `PLAYERS_MAX=18` (people playing on one day: with more folders
+  than that, look-alikes are joined).
 
 Each Story is a square, native-resolution crop on the player with a label (SMASH!, FULL LAYOUT,
 BIG DIG...) and a slow-motion replay of the moment (`PLAY_REPLAY=0` to turn that off).
-Clips are upright (1080x1920) and follow the player; the landscape original is kept in `outputs/plays/.wide/`.
+Clips are upright (1080x1920) and follow the player through the play, with the ball in the picture at the hit (when they are too far apart: a wider
+view with blurred bars); the landscape original is kept in `outputs/plays/.wide/`.
 `PLAY_SHAPE=landscape` saves the whole picture instead.
 
 Settings in `ig_config.env`: `PLAYS_PER_VIDEO=6`, `PLAY_MIN_SCORE=2.0`, `PLAY_PRE=3.0`, `PLAY_POST=2.5`,
@@ -174,8 +176,8 @@ Never commit them.
    from `inputs/`. The index is `outputs/.daily/index.json`; `make day-status` shows it and what is running now.
 3. Game-day Stories go up together, right after the plays of every uploaded video are cut, at any hour
    (`DAY_STORY_HOURS=7-23` would hold them overnight). Videos that arrive during the cutting are included.
-   One per player (`play_groups.py`), never more than `DAY_STORY_MAX=9` per game day: players with the most similar
-   outfits are joined first, then the best leftover plays share the last Story.
+   One per player (`play_groups.py`), never more than `DAY_STORY_MAX=9` per game day: folders that look like
+   the same person are joined first, then the best leftover plays share the last Story.
    Reel Stories are separate: 2 hours before each Reel, a Story of that Reel's best play (`ig_reels.py post-status`).
 4. Reels 10 a day, YouTube Shorts 10 a day, a photo carousel every 3 days (see `crontab.server`).
 

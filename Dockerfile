@@ -36,6 +36,10 @@ RUN if [ "$POSE" = "1" ]; then \
 
 WORKDIR /app/socialnetwork
 COPY . /app/socialnetwork
+# player recognition model (17 MB), used to follow a player and to sort plays per player
+RUN if [ "$POSE" = "1" ]; then python3 -c "import people, urllib.request as u, os; \
+      u.urlretrieve(people.URL, os.path.join('/app/models', people.WEIGHTS))" \
+      && chmod a+r /app/models/* && python3 people.py; fi
 RUN chmod +x run_volley_highlights.sh docker/entrypoint.sh dock \
  && python3 -c "import ig_reels; ig_reels.ensure_titles()" \
  && mkdir -p /app/artifacts/volleyball /config && chmod 777 /app/artifacts /app/artifacts/volleyball /config

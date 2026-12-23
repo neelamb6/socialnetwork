@@ -320,7 +320,7 @@ def day_clips(p, idx, day):
 def plan_stories(p, clips, room, k):
     """Split plays into at most `room` Stories of at most `k` plays: [{key, name, plays}], best first.
     1. one Story per player folder (play_groups.py)
-    2. too many? join the two players whose outfits look most alike, again and again
+    2. too many? join folders that are probably the same person (look most alike)
     3. still too many? the best ones keep their own Story; the best plays of the rest share the last"""
     if room <= 0 or not clips:
         return []
@@ -349,7 +349,7 @@ def plan_stories(p, clips, room, k):
         pairs = [(far(a, b), i, j) for i, a in enumerate(groups) for j, b in enumerate(groups)
                  if i < j and not a["name"] and not b["name"]]
         dist, i, j = min(pairs, default=(1.0, 0, 0))
-        if dist > 0.40:
+        if dist > 0.24:                                 # clearly different people: not in one Story
             break
         groups[i]["plays"] += groups.pop(j)["plays"]
     for g in groups:
