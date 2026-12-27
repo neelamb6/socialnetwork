@@ -5,7 +5,7 @@ people.py - who is who in a play clip.
   embed(crops)  what a person looks like, as 512 numbers. The same person gives nearly the same numbers
                 in another game or light (OSNet-AIN person re-identification, free, runs on the CPU).
   track(...)    follows the player of a play through the whole clip, by position AND looks, so the camera
-                doesn't jump to a teammate who runs past. Also finds the ball around the hit.
+                doesn't jump to a teammate who runs past. Also follows the ball.
 Used by best_plays.py (upright cut) and play_groups.py (one folder per player).
 """
 import math, os, subprocess, sys, urllib.request
@@ -74,6 +74,9 @@ def _walk(dets, a, ref, unit, step):
     when they are not seen."""
     # never dearer than "not seen": someone lying on the sand looks unlike himself standing
     looks = lambda q: 0.0 if ref is None else min(0.35, 4.0 * max(0.0, 1 - float(q["emb"] @ ref) - 0.12))
+    # someone on the other side of the net: much smaller, and his feet are higher in the picture
+    feet = dets[a[0]][a[1]]["box"][3] - 0.35 * unit
+    small = lambda q: min(0.6, 2.0 * max(0.0, math.log(unit / q["size"]) - 0.3)) if q["box"][3] < feet else 0.0
     miss, best, back = 0.45, {a: 0.0}, {}
     end = len(dets) if step > 0 else -1
     done = (abs(end - a[0]) * miss, a)
@@ -92,11 +95,14 @@ def _walk(dets, a, ref, unit, step):
                     far = d / (0.12 + 3.5 * g / FPS)    # 3.5 body heights a second = a sprint
                     if far > 1.3 or not 0.6 < r < 1.67:
                         continue
-                    c = best[(pf, i)] + 0.6 * far ** 2 + miss * (g - 1) + 0.3 * max(0, g - 3)
+                    # in 0.1 s nobody leaves his own outline: no overlap = most likely someone else
+                    same = _iou(p["box"], q["box"])
+                    move = 0.6 * far ** 2 * (1 - same) + (1.6 * max(0.0, 1 - same / 0.2) if g < 5 else 0.0)
+                    c = best[(pf, i)] + move + miss * (g - 1) + 0.3 * max(0, g - 3)
                     if top is None or c < top[0]:
                         top = (c, (pf, i))
             if top:
-                best[(f, j)] = top[0] + looks(q)
+                best[(f, j)] = top[0] + looks(q) + small(q)
                 back[(f, j)] = top[1]
                 c = best[(f, j)] + (abs(end - f) - 1) * miss
                 if c < done[0]:
@@ -108,42 +114,38 @@ def _walk(dets, a, ref, unit, step):
     return path
 
 
-def _ball(frames, dets, mine, k0, unit, low):
-    """Ball positions around the hit {frame: (x, y)}: the ball nearest the player, followed both ways."""
-    import best_plays
-    import numpy as np
-    det = best_plays.ball_model()
-    lo, hi = min(frames), max(frames) + 1
-    seen = {}
-    for k in range(lo, hi):
-        me = mine[min(mine, key=lambda f: abs(f - k))]
-        x0 = int(min(max(me["cx"] - 480, 0), W - 960))          # only the part the upright picture can show
-        r = det(np.ascontiguousarray(frames[k][:, x0:x0 + 960]), verbose=False, imgsz=1088, classes=[32], conf=0.06)[0]
-        seen[k] = [(x0 + float(x), float(y)) for x, y, _, _ in r.boxes.xywh.cpu().numpy()]
-    for k in list(seen):                                # balls lying on the sand
-        seen[k] = [b for b in seen[k] if sum(any(math.hypot(b[0] - c[0], b[1] - c[1]) < 6 for c in seen[g])
-                                              for g in seen if g != k and abs(g - k) <= 3) < 2]
-    # dive / dig: the touch comes before the body lies on the sand
-    a, z, late = (k0 - 9, k0 + 2, 0.03) if low else (k0 - 4, k0 + 4, 0.1)
-    near = []
-    for k in range(a, z + 1):
-        f = min(mine, key=lambda f: abs(f - k))
-        if abs(f - k) <= 2:
-            near += [(math.hypot(b[0] - mine[f]["cx"], b[1] - mine[f]["cy"]) / unit + late * abs(k - k0), k, b)
-                     for b in seen.get(k, [])]
-    if not near or min(near)[0] > 1.6:
+def _ball(seen, mine, unit):
+    """The game ball through the WHOLE clip {frame: (x, y)}. seen = [[(x, y, size, confidence), ...] per frame].
+    Balls lying still are dropped, then the best chain of positions a flying ball can really make is taken.
+    A ball that left through the top of the picture may stay away longer (up to 1.6 s) before it is back."""
+    move = [[b for b in cur if sum(any(math.hypot(b[0] - c[0], b[1] - c[1]) < 8 for c in o)
+                                   for g, o in enumerate(seen) if g != k) < 5] for k, cur in enumerate(seen)]
+    best, back = {}, {}
+    for f, cur in enumerate(move):
+        for j, q in enumerate(cur):
+            own = 0.15 + q[3]
+            if f in mine:                               # a ball at the player counts more than one of the next court
+                p = mine[f]
+                own += 0.5 * max(0.0, 1 - math.hypot(q[0] - p["cx"], q[1] - p["cy"]) / (1.5 * unit))
+            top = (0.0, None)
+            for g in range(1, min(f, 16) + 1):
+                for i, p in enumerate(move[f - g]):
+                    size = math.sqrt(p[2] * q[2])
+                    r, d = q[2] / p[2], math.hypot(q[0] - p[0], q[1] - p[1])
+                    above = max(p[1], q[1]) < 0.22 * H
+                    if g > (16 if above else 6) or not 0.45 < r < 2.2 or d > size * (4 + 7 * min(g, 4)):
+                        continue
+                    c = best[(f - g, i)] - 0.25 * d / (size * (4 + 7 * min(g, 4))) - (0.03 if above else 0.08) * (g - 1)
+                    if c > top[0]:
+                        top = (c, (f - g, i))
+            best[(f, j)], back[(f, j)] = top[0] + own, top[1]
+    if not best:
         return {}
-    _, k, b = min(near)
-    out = {k: b}
-    for step in (1, -1):
-        last, lk = b, k
-        for g in range(k + step, hi if step > 0 else lo - 1, step):
-            c = min(seen[g], key=lambda q: math.hypot(q[0] - last[0], q[1] - last[1]), default=None)
-            if c and math.hypot(c[0] - last[0], c[1] - last[1]) < 0.4 * unit + 1.2 * unit * abs(g - lk):
-                out[g], last, lk = c, c, g
-            elif abs(g - lk) > 4:
-                break
-    return out
+    n, out = max(best, key=best.get), {}
+    while n:
+        out[n[0]] = move[n[0]][n[1]][:2]
+        n = back[n]
+    return out if len(out) >= 4 else {}
 
 
 def track(cfg, video, start, length, moment, box, ball=True, kind=""):
@@ -157,14 +159,18 @@ def track(cfg, video, start, length, moment, box, ball=True, kind=""):
     p = subprocess.Popen([cfg["FFMPEG"], "-v", "error", "-ss", f"{start:.2f}", "-t", f"{length:.2f}", "-i", video,
                           "-an", "-vf", f"fps={FPS},scale={W}:{H}", "-f", "rawvideo", "-pix_fmt", "bgr24", "-"],
                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    k0, dets, frames, crops = int(round(moment * FPS)), [], {}, []
+    k0, dets, seen, crops = int(round(moment * FPS)), [], [], []
+    if ball:
+        import best_plays
+        find = best_plays.ball_model()
     while True:
         b = p.stdout.read(W * H * 3)
         if len(b) < W * H * 3:
             break
         img, k, cur = np.frombuffer(b, np.uint8).reshape(H, W, 3), len(dets), []
-        if ball and -15 <= k - k0 <= 10:
-            frames[k] = img
+        if ball:                                        # whole picture, full size: the ball is only 15-40 pixels
+            o = find(img, verbose=False, imgsz=W, classes=[32], conf=0.08)[0].boxes
+            seen.append([(*(float(v) for v in b[:3]), float(c)) for b, c in zip(o.xywh.cpu().numpy(), o.conf.cpu().numpy())])
         r = pm(img, verbose=False, imgsz=1280)[0]
         for kp, bx in zip(r.keypoints.data.cpu().numpy(), r.boxes.xyxy.cpu().numpy()) if r.keypoints is not None else []:
             x0, y0, x1, y1 = (float(v) for v in bx)
@@ -229,7 +235,7 @@ def track(cfg, video, start, length, moment, box, ball=True, kind=""):
     out["crop"] = [round(f / FPS, 2), [round(v, 1) for v in mine[f]["box"]]]
     if ball:
         out["ball"] = [[round(f / FPS, 2), round(x / W, 4), round(y / H, 4)]
-                       for f, (x, y) in sorted(_ball(frames, dets, mine, k0, unit, kind in ("dive", "dig")).items())]
+                       for f, (x, y) in sorted(_ball(seen, mine, unit).items())]
     return out
 
 

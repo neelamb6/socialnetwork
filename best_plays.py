@@ -54,7 +54,7 @@ SET = {"PLAYS_PER_VIDEO": "6", "PLAY_MIN_SCORE": "2.0", "PLAY_DIG_MIN": "2.4", "
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
 RULES = 6          # bump when the play rules change: old videos are re-scored from the pose cache
-FRAME = 3          # bump when the upright cut changes: existing clips are made again from .wide/
+FRAME = 4          # bump when the upright cut changes: existing clips are made again from .wide/
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".mkv", ".avi")
 
 
@@ -593,6 +593,14 @@ def color_tags(cfg, path):
     return ["-colorspace", m[1], "-color_primaries", m[2], "-color_trc", m[3], "-color_range", "tv"] if m else []
 
 
+def sound(cfg, video):
+    """ffmpeg name of the normal sound track. Some iPhone clips have a spatial one first, which can't be read."""
+    r = subprocess.run([cfg["FFMPEG"], "-hide_banner", "-i", video], capture_output=True).stderr.decode(errors="ignore")
+    tracks = [l for l in r.splitlines() if "Stream #0:" in l and "Audio:" in l]
+    n = next((i for i, l in enumerate(tracks) if "Audio: none" not in l and "Audio: unknown" not in l), None)
+    return ["-map", f"0:a:{n}"] if n is not None else []
+
+
 def wide_path(clip):
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(clip))), ".wide", os.path.basename(clip))
 
@@ -604,7 +612,7 @@ def contact_time(trk, moment, kind=""):
         return moment
     best = None
     for t, bx, by in trk.get("ball") or []:
-        if not moment - 1.0 <= t <= moment + 0.3:
+        if not moment - 1.2 <= t <= moment + 0.3:
             continue
         x0, y0, x1, y1 = min(trk["path"], key=lambda p: abs(p[0] - t))[1:]
         d = (max(x0 - bx, 0, bx - x1) * 16 / 9) ** 2 + max(y0 - by, 0, by - y1) ** 2
@@ -614,10 +622,11 @@ def contact_time(trk, moment, kind=""):
 
 
 def framing(trk, moment, length, ratio, hd=False, kind="", fixed=False):
-    """Where the crop looks, so the play is always in the picture. ratio = crop width / picture width (9:16 upright).
+    """Where the crop looks, so the ball is always in the picture. ratio = crop width / picture width (9:16 upright).
     Returns {"w": crop width, "y": top edge, "x": [[t, left edge], ...], "bars": True when wider than `ratio`}; all 0-1.
 
-      - the camera follows the player; around the ball touch it moves over so the ball is in the picture too
+      - the camera goes along with the ball for the whole clip, and keeps the player in the picture as well
+        whenever both fit; ball not found: it follows the player
       - a small, far-away player is zoomed in (up to 1.25x, 1.6x for 4K video)
       - ball and player too far apart, or the player was lost for a while: wider crop, blurred bars
       - fixed: always exactly `ratio` wide (square Stories)"""
@@ -636,9 +645,9 @@ def framing(trk, moment, length, ratio, hd=False, kind="", fixed=False):
                 return [a + (b - a) * u for a, b in zip(p[1:], q[1:])]
         return path[-1][1:]
 
-    def ball(t):                                        # ball position, filled in over short gaps (fast ball = blur)
+    def ball(t):                                        # ball position, filled in while blurred or above the picture
         for p, q in zip(spots, spots[1:]):
-            if p[0] - 0.01 <= t <= q[0] + 0.01 and q[0] - p[0] < 0.45:
+            if p[0] - 0.01 <= t <= q[0] + 0.01 and q[0] - p[0] < 1.65:
                 u = (t - p[0]) / max(q[0] - p[0], 1e-6)
                 return [a + (b - a) * u for a, b in zip(p[1:], q[1:])]
         return next((s[1:] for s in spots if abs(s[0] - t) < 0.06), None)
@@ -646,9 +655,10 @@ def framing(trk, moment, length, ratio, hd=False, kind="", fixed=False):
     def need(t, w=9.0):                                 # left/right edges that must be visible
         x0, _, x1, _ = at(t)
         b = ball(t)
-        if b and abs(t - hit) <= 0.9 and max(x1, b[0]) - min(x0, b[0]) + 2 * pad <= w:
-            x0, x1 = min(x0, b[0]), max(x1, b[0])
-        return x0 - pad, x1 + pad
+        if not b:
+            return x0 - pad, x1 + pad
+        a, c = min(x0 - pad, b[0] - 2 * pad), max(x1 + pad, b[0] + 2 * pad)
+        return (a, c) if c - a <= w else (b[0] - 2 * pad, b[0] + 2 * pad)
     near = [hit + k / 10 for k in range(-6, 7) if 0 <= hit + k / 10 <= length]
     core = [t for t in near if -(0.35 if low_play else 0.25) <= t - hit <= 0.25]
     seen = sum(1 for p in path if abs(p[0] - hit) <= 1.0) / 21
@@ -656,11 +666,11 @@ def framing(trk, moment, length, ratio, hd=False, kind="", fixed=False):
     w = ratio
     if fixed:
         pass
-    elif apart > ratio or seen < 0.4:
+    elif apart > 1.12 * ratio or seen < 0.4:           # a little too wide: no bars for that
         w = min(1.6 * ratio, max(apart, 1.35 * ratio if seen < 0.4 else 0), 1.0)
     else:                                               # room to zoom in on someone far away?
         tall = sorted(at(t)[3] - at(t)[1] for t in near)[len(near) // 2]
-        balls = [ball(t)[1] for t in near if ball(t) and need(t, ratio)[0] <= ball(t)[0] <= need(t, ratio)[1]]
+        balls = [max(s[2], 0.05) for s in spots]
         top = min([at(t)[1] for t in near] + balls) - 0.05
         low = max(at(t)[3] for t in near) + 0.05
         z = min(1.6 if hd else 1.25, 0.30 / max(tall, 0.01), 1 / max(low - top, 0.01), ratio / max(apart, 0.01))
@@ -675,7 +685,9 @@ def framing(trk, moment, length, ratio, hd=False, kind="", fixed=False):
         a, b = need(t, w)
         x0, _, x1, _ = at(t)
         c = (x0 + x1) / 2
-        lo.append(min(b - w / 2, c)); hi.append(max(a + w / 2, c))
+        lo.append(b - w / 2); hi.append(a + w / 2)
+        if lo[-1] > hi[-1]:
+            lo[-1] = hi[-1] = (a + b) / 2
         want.append(min(max(c, lo[-1]), hi[-1]))
     xs = list(want)
     g = [math.exp(-(k * step / 0.35) ** 2 / 2) for k in range(12)]
@@ -749,7 +761,7 @@ def cut(cfg, s, video, play, out, shape="landscape"):
     _, w, h = ig.probe(cfg, video)
     wide = wide_path(out) if shape == "vertical" and w / h > 0.6 else out     # filmed upright: nothing to crop
     os.makedirs(os.path.dirname(wide), exist_ok=True)
-    ig.ff(cfg, "-ss", f"{st:.2f}", "-i", video, "-t", f"{pre + post:.2f}", "-map", "0:v:0", "-map", "0:a:0?",
+    ig.ff(cfg, "-ss", f"{st:.2f}", "-i", video, "-t", f"{pre + post:.2f}", "-map", "0:v:0", *sound(cfg, video),
           "-c:v", "libx264", "-preset", "slow", "-crf", "16", "-pix_fmt", "yuv420p", *color_tags(cfg, video),
           "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", wide)
     finish_clip(cfg, wide, out, dict(play, source=os.path.basename(video), start=round(st, 2), moment=round(play["t"] - st, 2)))
