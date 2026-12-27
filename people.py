@@ -72,7 +72,8 @@ def _walk(dets, a, ref, unit, step):
     """Cheapest path of one person from detection a = (frame, index), forward or backward in time.
     Every frame costs: how far the person moved, how different they look from `ref`, or a fixed price
     when they are not seen."""
-    looks = lambda q: 0.0 if ref is None else 4.0 * max(0.0, 1 - float(q["emb"] @ ref) - 0.12)
+    # never dearer than "not seen": someone lying on the sand looks unlike himself standing
+    looks = lambda q: 0.0 if ref is None else min(0.35, 4.0 * max(0.0, 1 - float(q["emb"] @ ref) - 0.12))
     miss, best, back = 0.45, {a: 0.0}, {}
     end = len(dets) if step > 0 else -1
     done = (abs(end - a[0]) * miss, a)
@@ -107,7 +108,7 @@ def _walk(dets, a, ref, unit, step):
     return path
 
 
-def _ball(frames, dets, mine, k0, unit):
+def _ball(frames, dets, mine, k0, unit, low):
     """Ball positions around the hit {frame: (x, y)}: the ball nearest the player, followed both ways."""
     import best_plays
     import numpy as np
@@ -122,8 +123,14 @@ def _ball(frames, dets, mine, k0, unit):
     for k in list(seen):                                # balls lying on the sand
         seen[k] = [b for b in seen[k] if sum(any(math.hypot(b[0] - c[0], b[1] - c[1]) < 6 for c in seen[g])
                                               for g in seen if g != k and abs(g - k) <= 3) < 2]
-    near = [(math.hypot(b[0] - mine[k]["cx"], b[1] - mine[k]["cy"]) / unit + 0.1 * abs(k - k0), k, b)
-            for k in seen if k in mine and abs(k - k0) <= 4 for b in seen[k]]
+    # dive / dig: the touch comes before the body lies on the sand
+    a, z, late = (k0 - 9, k0 + 2, 0.03) if low else (k0 - 4, k0 + 4, 0.1)
+    near = []
+    for k in range(a, z + 1):
+        f = min(mine, key=lambda f: abs(f - k))
+        if abs(f - k) <= 2:
+            near += [(math.hypot(b[0] - mine[f]["cx"], b[1] - mine[f]["cy"]) / unit + late * abs(k - k0), k, b)
+                     for b in seen.get(k, [])]
     if not near or min(near)[0] > 1.6:
         return {}
     _, k, b = min(near)
@@ -139,7 +146,7 @@ def _ball(frames, dets, mine, k0, unit):
     return out
 
 
-def track(cfg, video, start, length, moment, box, ball=True):
+def track(cfg, video, start, length, moment, box, ball=True, kind=""):
     """Follow the player whose box (0-1) is `box` at `moment` (seconds after start) through the clip.
     Returns {"path": [[t, x0, y0, x1, y1]], "ball": [[t, x, y]], "emb": looks or None, "crop": best view},
     all positions 0-1, or None when nobody is found there."""
@@ -156,7 +163,7 @@ def track(cfg, video, start, length, moment, box, ball=True):
         if len(b) < W * H * 3:
             break
         img, k, cur = np.frombuffer(b, np.uint8).reshape(H, W, 3), len(dets), []
-        if ball and -12 <= k - k0 <= 10:
+        if ball and -15 <= k - k0 <= 10:
             frames[k] = img
         r = pm(img, verbose=False, imgsz=1280)[0]
         for kp, bx in zip(r.keypoints.data.cpu().numpy(), r.boxes.xyxy.cpu().numpy()) if r.keypoints is not None else []:
@@ -186,7 +193,7 @@ def track(cfg, video, start, length, moment, box, ball=True):
         return None
     _, f0, j0 = max(cand)
     a = (f0, j0)
-    unit = max(3.3 * 0.25 * (want[3] - want[1]), dets[f0][j0]["size"])
+    unit = max(3.3 * 0.25 * (want[3] - want[1]), dets[f0][j0]["size"], 1.1 * (want[2] - want[0]))   # body height, also when laid out
     ref, nodes = dets[f0][j0]["emb"], [a]
     for _ in range(3):                                  # 2nd/3rd pass: looks averaged over the path so far
         nodes = sorted(_walk(dets, a, ref, unit, -1) + [a] + _walk(dets, a, ref, unit, 1))
@@ -222,7 +229,7 @@ def track(cfg, video, start, length, moment, box, ball=True):
     out["crop"] = [round(f / FPS, 2), [round(v, 1) for v in mine[f]["box"]]]
     if ball:
         out["ball"] = [[round(f / FPS, 2), round(x / W, 4), round(y / H, 4)]
-                       for f, (x, y) in sorted(_ball(frames, dets, mine, k0, unit).items())]
+                       for f, (x, y) in sorted(_ball(frames, dets, mine, k0, unit, kind in ("dive", "dig")).items())]
     return out
 
 

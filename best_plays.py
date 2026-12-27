@@ -54,7 +54,7 @@ SET = {"PLAYS_PER_VIDEO": "6", "PLAY_MIN_SCORE": "2.0", "PLAY_DIG_MIN": "2.4", "
 SMASH_SPEED = 10.0   # ball speed (torso lengths / s) that counts as an attack (soft sets ~2-5, smashes 12+)
 SET_SPEED = 4.5      # slower than this off the hand = a set, not a hit
 RULES = 6          # bump when the play rules change: old videos are re-scored from the pose cache
-FRAME = 2          # bump when the upright cut changes: existing clips are made again from .wide/
+FRAME = 3          # bump when the upright cut changes: existing clips are made again from .wide/
 VIDEO_EXT = (".mov", ".mp4", ".m4v", ".mkv", ".avi")
 
 
@@ -597,16 +597,35 @@ def wide_path(clip):
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(clip))), ".wide", os.path.basename(clip))
 
 
-def framing(trk, moment, length, ratio, hd=False):
-    """Where the upright crop looks, so the play is always in the picture. ratio = 9:16 crop width / picture width.
-    Returns {"w": crop width, "y": top edge, "x": [[t, left edge], ...], "bars": True when wider than 9:16}; all 0-1.
+def contact_time(trk, moment, kind=""):
+    """When the ball is touched. A dive is found by the body lying on the sand, which is 0.2-0.6 s after the
+    touch, so for dives and digs it is the moment the ball is nearest to the player."""
+    if kind not in ("dive", "dig"):
+        return moment
+    best = None
+    for t, bx, by in trk.get("ball") or []:
+        if not moment - 1.0 <= t <= moment + 0.3:
+            continue
+        x0, y0, x1, y1 = min(trk["path"], key=lambda p: abs(p[0] - t))[1:]
+        d = (max(x0 - bx, 0, bx - x1) * 16 / 9) ** 2 + max(y0 - by, 0, by - y1) ** 2
+        if best is None or d < best[0] - 1e-5:
+            best = (d, t)
+    return best[1] if best and best[0] < 0.25 ** 2 else max(0.0, moment - 0.3)
 
-      - the camera follows the player; around the hit it moves over so the ball is in the picture too
+
+def framing(trk, moment, length, ratio, hd=False, kind="", fixed=False):
+    """Where the crop looks, so the play is always in the picture. ratio = crop width / picture width (9:16 upright).
+    Returns {"w": crop width, "y": top edge, "x": [[t, left edge], ...], "bars": True when wider than `ratio`}; all 0-1.
+
+      - the camera follows the player; around the ball touch it moves over so the ball is in the picture too
       - a small, far-away player is zoomed in (up to 1.25x, 1.6x for 4K video)
-      - ball and player too far apart for 9:16, or the player was lost for a while: wider crop, blurred bars"""
+      - ball and player too far apart, or the player was lost for a while: wider crop, blurred bars
+      - fixed: always exactly `ratio` wide (square Stories)"""
     import math
-    path, ball = trk["path"], {b[0]: b[1:] for b in trk.get("ball") or []}
-    pad = 0.012
+    path, spots = trk["path"], sorted(trk.get("ball") or [])
+    pad, step = 0.02, 0.1
+    hit = contact_time(trk, moment, kind)
+    low_play = kind in ("dive", "dig")
 
     def at(t):                                          # player box, held / filled in when not seen
         if t <= path[0][0]:
@@ -617,50 +636,58 @@ def framing(trk, moment, length, ratio, hd=False):
                 return [a + (b - a) * u for a, b in zip(p[1:], q[1:])]
         return path[-1][1:]
 
+    def ball(t):                                        # ball position, filled in over short gaps (fast ball = blur)
+        for p, q in zip(spots, spots[1:]):
+            if p[0] - 0.01 <= t <= q[0] + 0.01 and q[0] - p[0] < 0.45:
+                u = (t - p[0]) / max(q[0] - p[0], 1e-6)
+                return [a + (b - a) * u for a, b in zip(p[1:], q[1:])]
+        return next((s[1:] for s in spots if abs(s[0] - t) < 0.06), None)
+
     def need(t, w=9.0):                                 # left/right edges that must be visible
         x0, _, x1, _ = at(t)
-        b = ball.get(round(round(t * 10) / 10, 2))
-        if b and abs(t - moment) <= 0.8 and max(x1, b[0]) - min(x0, b[0]) + 2 * pad <= w:
+        b = ball(t)
+        if b and abs(t - hit) <= 0.9 and max(x1, b[0]) - min(x0, b[0]) + 2 * pad <= w:
             x0, x1 = min(x0, b[0]), max(x1, b[0])
         return x0 - pad, x1 + pad
-    hit = [moment + k / 10 for k in range(-6, 7) if 0 <= moment + k / 10 <= length]
-    core = [t for t in hit if abs(t - moment) <= 0.25]
-    seen = sum(1 for p in path if abs(p[0] - moment) <= 1.0) / 21
+    near = [hit + k / 10 for k in range(-6, 7) if 0 <= hit + k / 10 <= length]
+    core = [t for t in near if -(0.35 if low_play else 0.25) <= t - hit <= 0.25]
+    seen = sum(1 for p in path if abs(p[0] - hit) <= 1.0) / 21
     apart = max(b - a for a, b in (need(t) for t in core))
     w = ratio
-    if apart > ratio or seen < 0.5:
-        w = min(1.6 * ratio, max(apart, 1.35 * ratio if seen < 0.5 else 0), 1.0)
+    if fixed:
+        pass
+    elif apart > ratio or seen < 0.4:
+        w = min(1.6 * ratio, max(apart, 1.35 * ratio if seen < 0.4 else 0), 1.0)
     else:                                               # room to zoom in on someone far away?
-        tall = sorted(at(t)[3] - at(t)[1] for t in hit)[len(hit) // 2]
-        balls = [b[1] for t, b in ball.items() if abs(t - moment) <= 0.6 and need(t, ratio)[0] <= b[0] <= need(t, ratio)[1]]
-        top = min([at(t)[1] for t in hit] + balls) - 0.05
-        low = max(at(t)[3] for t in hit) + 0.05
+        tall = sorted(at(t)[3] - at(t)[1] for t in near)[len(near) // 2]
+        balls = [ball(t)[1] for t in near if ball(t) and need(t, ratio)[0] <= ball(t)[0] <= need(t, ratio)[1]]
+        top = min([at(t)[1] for t in near] + balls) - 0.05
+        low = max(at(t)[3] for t in near) + 0.05
         z = min(1.6 if hd else 1.25, 0.30 / max(tall, 0.01), 1 / max(low - top, 0.01), ratio / max(apart, 0.01))
         w = ratio / max(1.0, z)
     hgt = w / ratio                                     # crop height (1 = full picture)
-    y = 0.0
-    if hgt < 1:
-        y = min(max((top + low) / 2 - hgt / 2, 0.0), 1 - hgt)
-    step, sig = 0.1, 0.35
+    y = min(max((top + low) / 2 - hgt / 2, 0.0), 1 - hgt) if hgt < 1 else 0.0
+
+    # camera middle: smooth, but inside [lo, hi], where player (and ball, around the touch) are in the picture
     ts = [k * step for k in range(int(length / step) + 2)]
-    raw = []
+    lo, hi, want = [], [], []
     for t in ts:
         a, b = need(t, w)
         x0, _, x1, _ = at(t)
-        c = (x0 + x1) / 2                               # player in the middle, moved over just enough for the ball
-        raw.append(min(max(c, b - w / 2), a + w / 2) if b - a <= w else c)
-    keys = []
-    for k, t in enumerate(ts):
-        ws = [math.exp(-((j - k) * step / sig) ** 2 / 2) for j in range(len(ts))]
-        x = sum(g * v for g, v in zip(ws, raw)) / sum(ws)
-        if abs(t - moment) <= 0.8:                      # smoothing must not lose the play
-            a, b = need(t, w)
-            if b - a <= w:
-                x = min(max(x, b - w / 2), a + w / 2)
-        keys.append(x)
-    soft = [sum(keys[max(0, k - 1):k + 2]) / len(keys[max(0, k - 1):k + 2]) for k in range(len(keys))]
-    xs = [[round(t, 2), round(min(max(x - w / 2, 0.0), 1 - w), 5)] for t, x in zip(ts, soft)]
-    return {"w": round(w, 5), "y": round(y, 5), "x": xs, "bars": w > ratio * 1.001}
+        c = (x0 + x1) / 2
+        lo.append(min(b - w / 2, c)); hi.append(max(a + w / 2, c))
+        want.append(min(max(c, lo[-1]), hi[-1]))
+    xs = list(want)
+    g = [math.exp(-(k * step / 0.35) ** 2 / 2) for k in range(12)]
+    for _ in range(25):                                 # smooth, push back inside, again: starts to move early
+        ys = []
+        for k in range(len(xs)):
+            js = range(max(0, k - 11), min(len(xs), k + 12))
+            ys.append(sum(g[abs(j - k)] * xs[j] for j in js) / sum(g[abs(j - k)] for j in js))
+        xs = [min(max(0.7 * v + 0.3 * c, a), b) for v, c, a, b in zip(ys, want, lo, hi)]
+    soft = [sum(xs[max(0, k - 1):k + 2]) / len(xs[max(0, k - 1):k + 2]) for k in range(len(xs))]
+    keys = [[round(t, 2), round(min(max(x - w / 2, 0.0), 1 - w), 5)] for t, x in zip(ts, soft)]
+    return {"w": round(w, 5), "y": round(y, 5), "x": keys, "bars": w > ratio * 1.001}
 
 
 def _expr(xs):
@@ -679,7 +706,7 @@ def cut_vertical(cfg, wide, meta, out):
     length, w, h = ig.probe(cfg, wide)
     ratio = h * 9 / 16 / w
     trk = meta.get("track") or {"path": [[meta["moment"], *meta["box"]]], "ball": []}
-    f = framing(trk, meta["moment"], length, ratio, hd=h > 1500)
+    f = framing(trk, meta["moment"], length, ratio, hd=h > 1500, kind=meta.get("kind", ""))
     W = round(1080 / f["w"] / 2) * 2                    # enlarged first: the camera move is smoother
     HH = round(W * h / w / 2) * 2
     crop = f"scale={W}:{HH}:flags=lanczos,crop=1080:{min(1920, HH)}:x='iw*({_expr(f['x'])})':y={int(f['y'] * HH)}"
@@ -699,7 +726,7 @@ def finish_clip(cfg, wide, out, meta):
         try:
             import people
             dur, _, _ = ig.probe(cfg, wide)
-            meta["track"] = people.track(cfg, wide, 0, dur, meta["moment"], meta["box"])
+            meta["track"] = people.track(cfg, wide, 0, dur, meta["moment"], meta["box"], kind=meta.get("kind", ""))
         except Exception as e:
             say(f"   could not follow the player ({e}); camera stays on the spot of the hit")
             meta["track"] = None
@@ -707,7 +734,9 @@ def finish_clip(cfg, wide, out, meta):
         cut_vertical(cfg, wide, meta, out + ".part.mp4")
         os.replace(out + ".part.mp4", out)
     meta["frame"] = FRAME
-    ig.ff(cfg, "-ss", f"{meta['moment']:.2f}", "-i", out, "-frames:v", "1", "-vf",
+    if meta.get("track"):
+        meta["contact"] = round(contact_time(meta["track"], meta["moment"], meta.get("kind", "")), 2)
+    ig.ff(cfg, "-ss", f"{meta.get('contact', meta['moment']):.2f}", "-i", out, "-frames:v", "1", "-vf",
           "scale=360:-2" if wide != out else "scale=640:-2", "-q:v", "3", os.path.splitext(out)[0] + ".jpg")
     json.dump(meta, open(os.path.splitext(out)[0] + ".json", "w"), indent=2)
 
@@ -726,30 +755,41 @@ def cut(cfg, s, video, play, out, shape="landscape"):
     finish_clip(cfg, wide, out, dict(play, source=os.path.basename(video), start=round(st, 2), moment=round(play["t"] - st, 2)))
 
 
+def old_cuts(base):
+    """Upright clips made by an older version of the camera: [(folder, name, meta)], unposted ones first."""
+    out = []
+    for d in (os.path.join(base, "inprogress"), os.path.join(base, "posted")):
+        for n in sorted(os.listdir(d)) if os.path.isdir(d) else []:
+            p = os.path.join(d, n[:-4] + ".json")
+            if n.endswith(".mp4") and not n.startswith(".") and os.path.exists(wide_path(os.path.join(d, n))) and os.path.exists(p):
+                try:
+                    meta = json.load(open(p))
+                except ValueError:
+                    continue
+                if meta.get("frame") != FRAME and meta.get("frame_fails", 0) < 2:
+                    out.append((d, n, meta))
+    return out
+
+
 def reframe(cfg, base):
-    """Upright clips cut by an older version (camera could follow the wrong player): make them again
-    from the landscape original, without scanning the video again."""
+    """Make those clips again from the landscape original, without scanning the video again."""
     import play_groups
-    d = os.path.join(base, "inprogress")
-    old = []
-    for n in sorted(os.listdir(d)):
-        p = os.path.join(d, n[:-4] + ".json")
-        if n.endswith(".mp4") and not n.startswith(".") and os.path.exists(wide_path(os.path.join(d, n))) and os.path.exists(p):
-            meta = json.load(open(p))
-            if meta.get("frame") != FRAME:
-                old.append((n, meta))
-    for i, (n, meta) in enumerate(old, 1):
+    old = old_cuts(base)
+    pdir = os.path.join(base, "players")
+    for i, (d, n, meta) in enumerate(old, 1):
         say(f"new upright cut {i}/{len(old)}: {n}")
-        meta.pop("path", None); meta.pop("track", None)
+        clip, when = os.path.join(d, n), os.path.getmtime(os.path.join(d, n))
+        fresh = {k: v for k, v in meta.items() if k not in ("path", "track", "contact", "frame_fails")}
         try:
-            finish_clip(cfg, wide_path(os.path.join(d, n)), os.path.join(d, n), meta)
-            pdir = os.path.join(base, "players")
+            finish_clip(cfg, wide_path(clip), clip, fresh)
+            os.utime(clip, (when, when))                # keeps its place in the queue
             for g in os.listdir(pdir) if os.path.isdir(pdir) else []:      # stays in the folder you put it in
                 if os.path.exists(os.path.join(pdir, g, n)):
                     for f in (n, n[:-4] + ".jpg"):
                         play_groups._link(os.path.join(d, f), os.path.join(pdir, g, f))
         except Exception as e:
             say(f"   {n} FAILED: {e}")
+            json.dump(dict(meta, frame_fails=meta.get("frame_fails", 0) + 1), open(clip[:-4] + ".json", "w"), indent=2)
 
 
 # ------------------------------------------------------------ main

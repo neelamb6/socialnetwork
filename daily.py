@@ -205,6 +205,9 @@ def cmd_process(cfg):
     cutting(False)                                      # left over from a run that was stopped
     if not todo:
         log(p, "Nothing in inputs.")
+        import best_plays
+        if best_plays.old_cuts(os.path.join(p["out"], "plays")):      # the upright cut was improved: redo older clips
+            run(p, [sys.executable, os.path.join(HERE, "best_plays.py")], "making older best-play clips again")
         check_rallies(cfg, p); return
 
     # 2. best plays (skips videos already done)

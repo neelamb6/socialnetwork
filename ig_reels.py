@@ -2757,13 +2757,20 @@ def build_play_story(cfg, d, clip, out):
     m = re.search(r"yuv420p(?:10le)?\((?:tv|pc), (\w+)/(\w+)/([\w-]+)", info)
     if m:
         tags = ["-colorspace", m[1], "-color_primaries", m[2], "-color_trc", m[3], "-color_range", "tv"]
-    fg = f"crop={side}:{side}:{x}:0,scale=1080:1080:flags=lanczos"
+    pan = str(x)
+    if pm.get("track") and w > side:                    # follow the player, ball in the picture at the touch
+        import best_plays
+        f = best_plays.framing(pm["track"], mt, dur, side / w, kind=kind, fixed=True)
+        pan = f"'iw*({best_plays._expr(f['x'])})'"
+        mt = float(pm.get("contact", mt))
+        r0, r1 = max(0.0, mt - 1.2), min(dur, mt + 0.9)
+    fg = "scale=1080:1080:flags=lanczos"
     if slow:
-        fc = (f"[0:v]split=2[m][r];[r]trim={r0:.2f}:{r1:.2f},setpts={slow}*(PTS-STARTPTS)[rs];"
+        fc = (f"[0:v]crop={side}:{side}:x={pan}:y=0,split=2[m][r];[r]trim={r0:.2f}:{r1:.2f},setpts={slow}*(PTS-STARTPTS)[rs];"
               f"[m][rs]concat=n=2:v=1:a=0,split[a][b];")
         total = dur + (r1 - r0) * slow
     else:
-        fc = "[0:v]split[a][b];"
+        fc = f"[0:v]crop={side}:{side}:x={pan}:y=0,split[a][b];"
         total = dur
     fc += ("[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=30,"
            f"eq=brightness=-0.15[bg];[b]{fg}[fg];[bg][fg]overlay=0:(H-h)/2[v1];"
