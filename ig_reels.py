@@ -1196,6 +1196,9 @@ def on_fail(d, err):
         open(os.path.join(d["work"], ".backoff"), "w").write(str(int(until)))
         log(d, f"   Instagram rate limit: nothing lost, will try again after "
                f"{time.strftime('%H:%M', time.localtime(until))}.")
+    elif isinstance(err, LinkError):
+        log(d, "   No public link could be made for Instagram (Cloudflare late or down, backup down too); the clip is fine and \n"
+               "   keeps its place, the next slot tries again. To be independent of these free links: CLOUDINARY_URL in ig_config.env.")
     elif _media_error(err):
         log(d, "   Instagram could not download or process this file; posting is NOT paused. "
                "The next slot tries again (after 3 failures the clip goes to the back of the queue).")
@@ -1388,34 +1391,106 @@ def public_host(cfg, folder, names, avoid_tunnel=False):
             if mode == "cloudinary":
                 raise
             print(f"   Cloudinary failed ({e}); trying the temporary link")
-    if mode != "litterbox" and not avoid_tunnel:
+    if mode == "litterbox" or avoid_tunnel:
+        return _Litter(folder, names)
+    # Cloudflare sometimes publishes a new link minutes late. Short wait first, then the backup link,
+    # and when that is down too: keep waiting for the SAME link (a new one would start the wait again).
+    try:
+        return _Tunnel(folder, wait=90 if mode == "auto" else 600)
+    except RuntimeError as e:
+        if mode == "tunnel":
+            raise
+        first = e
+        print(f"   temporary link failed ({e}); using the backup link", flush=True)
+    try:
+        return _Litter(folder, names)
+    except LinkError as e:
+        if not isinstance(first, LinkError):            # cloudflared itself did not start: nothing to wait for
+            raise LinkError(f"{first}; {e}")
+        print(f"   {e}; waiting up to 10 min for the temporary link", flush=True)
         try:
-            return _Tunnel(folder)
-        except RuntimeError as e:
-            if mode == "tunnel":
-                raise
-            print(f"   temporary link failed ({e}); using the backup link")
-    return _Litter(folder, names)
+            return _Tunnel(folder, wait=600)
+        except RuntimeError as e2:
+            raise LinkError(f"temporary link: {e2}; {e}")
+
+
+def _public_ips(host):
+    """Addresses of `host` according to public DNS over HTTPS. The home router is not asked: it remembers a
+    "does not exist" answer for minutes. [] = not published yet, None = public DNS can't be reached."""
+    answered = False
+    for api in ("https://dns.google/resolve", "https://cloudflare-dns.com/dns-query"):
+        try:
+            req = urllib.request.Request(f"{api}?name={host}&type=A", headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(req, context=SSL_CTX, timeout=10) as r:
+                ans = json.loads(r.read())
+            answered = answered or ans.get("Status") in (0, 3)
+            ips = [x["data"] for x in ans.get("Answer", []) if x.get("type") == 1]
+            if ips:
+                return ips
+        except Exception:
+            pass
+    return [] if answered else None
+
+
+def _get_via(host, path, ip=None):
+    """(status, first bytes) of https://host/path, connecting straight to `ip` when given."""
+    import http.client, socket
+    c = http.client.HTTPSConnection(host, 443, timeout=15, context=SSL_CTX)
+    try:
+        if ip:
+            c.sock = c._context.wrap_socket(socket.create_connection((ip, 443), 15), server_hostname=host)
+        c.request("GET", path, headers={"User-Agent": "facebookexternalhit/1.1"})
+        r = c.getresponse()
+        return r.status, r.read(64)
+    finally:
+        c.close()
 
 
 class _Tunnel:
     """Serve one folder on a temporary public HTTPS link (Cloudflare quick tunnel,
-    no account needed). Only lives for the few minutes Instagram needs to fetch."""
+    no account needed). One cloudflared runs for the whole job and is used again for the next file
+    or retry; every use gets its own secret path, which stops working at close()."""
+    live = None                                         # the running tunnel: url, proc, httpd, born
+    shares = {}                                         # secret path -> (folder, served)
 
-    def __init__(self, folder):
-        import http.server, threading, functools, socket
-        self.folder = folder
+    def __init__(self, folder, wait=600):
+        import uuid
+        self.folder, self.kind = folder, "temporary link"
+        cur = _Tunnel.live
+        if cur and (cur["proc"].poll() is not None or (not cur["ok"] and time.time() - cur["born"] > 900)):
+            _Tunnel.stop()                              # died, or never published in 15 min: a new one
+        if not _Tunnel.live:
+            self._launch()
+        self.url = _Tunnel.live["url"]
+        self.key = uuid.uuid4().hex
+        self.served = {"bytes": 0, "hits": 0}
+        _Tunnel.shares[self.key] = (folder, self.served)
+        ok, why = self._reachable(wait)
+        if not ok:
+            self.close()
+            raise LinkError(f"the temporary link was made but can't be opened from the internet: {why}")
+        _Tunnel.live["ok"] = True
+
+    def _launch(self):
+        import http.server, threading, socket, atexit
         exe = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
         if not os.path.exists(exe):
             raise RuntimeError("cloudflared not installed. Mac: brew install cloudflared | Ubuntu: see README")
         sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
 
-        served = self.served = {"bytes": 0, "hits": 0}
+        shares = _Tunnel.shares
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             """Static files with HTTP Range support (Instagram downloads in chunks)."""
             def log_message(self, *a):
                 pass
+
+            def translate_path(self, path):
+                key, _, name = path.split("?")[0].lstrip("/").partition("/")
+                self.share = shares.get(key)
+                if not self.share or not name or "/" in name or name.startswith("."):
+                    return os.path.join(os.sep, "nonexistent", "file")
+                return os.path.join(self.share[0], urllib.parse.unquote(name).replace("/", "_"))
 
             def handle(self):
                 try:
@@ -1448,7 +1523,8 @@ class _Tunnel:
                 return f
 
             def copyfile(self, src, dst):
-                is_reel = self.path.split("?")[0].endswith("reel.mp4")
+                is_reel = bool(self.share) and self.path.split("?")[0].endswith(".mp4")
+                served = self.share[1] if self.share else {"bytes": 0, "hits": 0}
                 if is_reel:
                     served["hits"] += 1
                 n = getattr(self, "_remaining", None)
@@ -1461,9 +1537,15 @@ class _Tunnel:
                         served["bytes"] += len(b)
                     if n is not None:
                         n -= len(b)
-        handler = functools.partial(Quiet, directory=folder)
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
-        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+            def do_GET(self):
+                if self.path == "/linkcheck":
+                    self.send_response(200); self.send_header("Content-Length", "2")
+                    self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(b"ok")
+                    return
+                self._remaining = None
+                super().do_GET()
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Quiet)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
         why = "no link"
         for tries in range(3):                     # quick tunnels sometimes fail to start: try again
             if tries:
@@ -1473,34 +1555,39 @@ class _Tunnel:
                 break
             self._stop_proc()
         else:
-            self.close()
+            httpd.shutdown()
             raise RuntimeError(f"could not start temporary link (cloudflared: {why})")
-        time.sleep(8)  # let the public hostname propagate before Instagram fetches
-        self.kind = "temporary link"
-        if not self._reachable():
-            self.close()
-            raise LinkError("the temporary link was made but can't be opened from the internet")
+        _Tunnel.live = {"url": self.url, "proc": self.proc, "httpd": httpd, "born": time.time(), "ok": False}
+        atexit.register(_Tunnel.stop)
 
     def link(self, name):
-        return f"{self.url}/{name}"
+        return f"{self.url}/{self.key}/{urllib.parse.quote(name)}"
 
-    def _reachable(self):
-        """Fetch a tiny file through the public link, like Instagram will (up to ~60 s)."""
-        probe = os.path.join(self.folder, ".linkcheck.txt")
-        open(probe, "w").write("ok")
-        try:
-            for i in range(12):
-                try:
-                    req = urllib.request.Request(f"{self.url}/.linkcheck.txt", headers={"User-Agent": "facebookexternalhit/1.1"})
-                    with urllib.request.urlopen(req, context=SSL_CTX, timeout=15) as r:
-                        if r.status == 200 and r.read(2) == b"ok":
-                            return True
-                except Exception:
-                    pass
-                time.sleep(5)
-            return False
-        finally:
-            os.path.exists(probe) and os.remove(probe)
+    def _reachable(self, wait):
+        """Open the public link like Instagram will, until it works or `wait` seconds are over."""
+        host, t0, told, why = self.url.split("//")[1], time.time(), False, ""
+        while True:
+            try:
+                ips = _public_ips(host)
+                if ips == []:
+                    why = "Cloudflare has not published its name yet"
+                else:
+                    st, body = _get_via(host, "/linkcheck", ips[0] if ips else None)
+                    if st == 200 and body == b"ok":
+                        if told:
+                            print(f"   temporary link works after {time.time() - t0:.0f} s", flush=True)
+                        return True, ""
+                    why = f"HTTP {st}"
+            except Exception as e:
+                why = str(e) or type(e).__name__
+            if _Tunnel.live["proc"].poll() is not None:
+                return False, "cloudflared stopped"
+            if time.time() - t0 >= wait:
+                return False, f"{why} (waited {time.time() - t0:.0f} s)"
+            if not told and time.time() - t0 > 20:
+                told = True
+                print(f"   waiting for the temporary link ({why})", flush=True)
+            time.sleep(5)
 
     def _start(self, exe, port):
         self.proc = subprocess.Popen([exe, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", f"http://127.0.0.1:{port}"],
@@ -1554,11 +1641,21 @@ class _Tunnel:
             pass
 
     def close(self):
-        self._stop_proc()
-        try:
-            self.httpd.shutdown()
-        except Exception:
-            pass
+        """These files are no longer public. cloudflared keeps running for the next file, until the job ends."""
+        _Tunnel.shares.pop(self.key, None)
+
+    @staticmethod
+    def stop():
+        cur, _Tunnel.live = _Tunnel.live, None
+        if cur:
+            try:
+                cur["proc"].terminate(); cur["proc"].wait(5)
+            except Exception:
+                pass
+            try:
+                cur["httpd"].shutdown()
+            except Exception:
+                pass
 
 
 def publish_via_tunnel(cfg, meta):
@@ -1757,7 +1854,7 @@ def cmd_post_next(cfg, d):
         log_error(d, "Reel", e, clip=clip and os.path.basename(clip))
         on_fail(d, e)
         try:
-            if _media_error(e) and clip and os.path.exists(clip):
+            if _media_error(e) and not isinstance(e, LinkError) and clip and os.path.exists(clip):
                 fp = os.path.join(d["work"], "fails.json")
                 fails = json.load(open(fp)) if os.path.exists(fp) else {}
                 n = fails[os.path.basename(clip)] = fails.get(os.path.basename(clip), 0) + 1
