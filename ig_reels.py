@@ -1391,12 +1391,17 @@ def public_host(cfg, folder, names, avoid_tunnel=False):
             if mode == "cloudinary":
                 raise
             print(f"   Cloudinary failed ({e}); trying the temporary link")
-    if mode == "litterbox" or avoid_tunnel:
+    if mode == "litterbox":
         return _Litter(folder, names)
+    if avoid_tunnel:
+        try:
+            return _Litter(folder, names)
+        except LinkError as e:
+            print(f"   {e}; using the temporary link again", flush=True)
     # Cloudflare sometimes publishes a new link minutes late. Short wait first, then the backup link,
     # and when that is down too: keep waiting for the SAME link (a new one would start the wait again).
     try:
-        return _Tunnel(folder, wait=90 if mode == "auto" else 600)
+        return _temp_link(cfg, folder, names, 90 if mode == "auto" else 600)
     except RuntimeError as e:
         if mode == "tunnel":
             raise
@@ -1409,7 +1414,7 @@ def public_host(cfg, folder, names, avoid_tunnel=False):
             raise LinkError(f"{first}; {e}")
         print(f"   {e}; waiting up to 10 min for the temporary link", flush=True)
         try:
-            return _Tunnel(folder, wait=600)
+            return _temp_link(cfg, folder, names, 600)
         except RuntimeError as e2:
             raise LinkError(f"temporary link: {e2}; {e}")
 
@@ -1457,8 +1462,8 @@ class _Tunnel:
         import uuid
         self.folder, self.kind = folder, "temporary link"
         cur = _Tunnel.live
-        if cur and (cur["proc"].poll() is not None or (not cur["ok"] and time.time() - cur["born"] > 900)):
-            _Tunnel.stop()                              # died, or never published in 15 min: a new one
+        if cur and (cur["proc"].poll() is not None or (not cur["ok"] and time.time() - cur["born"] > 1800)):
+            _Tunnel.stop()                              # died, or never published in 30 min: a new one
         if not _Tunnel.live:
             self._launch()
         self.url = _Tunnel.live["url"]
@@ -1471,14 +1476,18 @@ class _Tunnel:
             raise LinkError(f"the temporary link was made but can't be opened from the internet: {why}")
         _Tunnel.live["ok"] = True
 
-    def _launch(self):
-        import http.server, threading, socket, atexit
+    @staticmethod
+    def exe():
         exe = shutil.which("cloudflared") or "/opt/homebrew/bin/cloudflared"
         if not os.path.exists(exe):
             raise RuntimeError("cloudflared not installed. Mac: brew install cloudflared | Ubuntu: see README")
-        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
+        return exe
 
-        shares = _Tunnel.shares
+    @staticmethod
+    def serve(shares):
+        """Web server for the shared folders, on this machine only (cloudflared passes requests on). (httpd, port)"""
+        import http.server, threading, socket
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); port = sock.getsockname()[1]; sock.close()
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             """Static files with HTTP Range support (Instagram downloads in chunks)."""
@@ -1525,6 +1534,13 @@ class _Tunnel:
             def copyfile(self, src, dst):
                 is_reel = bool(self.share) and self.path.split("?")[0].endswith(".mp4")
                 served = self.share[1] if self.share else {"bytes": 0, "hits": 0}
+                try:
+                    self._copy(src, dst, is_reel, served)
+                finally:
+                    if is_reel and hasattr(served, "save"):
+                        served.save()
+
+            def _copy(self, src, dst, is_reel, served):
                 if is_reel:
                     served["hits"] += 1
                 n = getattr(self, "_remaining", None)
@@ -1546,6 +1562,12 @@ class _Tunnel:
                 super().do_GET()
         httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), Quiet)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, port
+
+    def _launch(self):
+        import atexit
+        exe = self.exe()
+        httpd, port = self.serve(_Tunnel.shares)
         why = "no link"
         for tries in range(3):                     # quick tunnels sometimes fail to start: try again
             if tries:
@@ -1656,6 +1678,178 @@ class _Tunnel:
                 cur["httpd"].shutdown()
             except Exception:
                 pass
+
+
+# ---- link service: one temporary link that stays open all the time (docker "link" container).
+# Cloudflare can take 10+ minutes to publish a new link, so it is made long before a post needs it.
+def _link_dir(cfg):
+    return os.path.join(cfg["OUTPUTS_DIR"], ".ig_links")
+
+
+def _link_state(cfg):
+    """{"url", "ok", "beat", "why"} of the link service, or None when it isn't running."""
+    try:
+        st = json.load(open(os.path.join(_link_dir(cfg), "state.json")))
+        return st if time.time() - st["beat"] < 300 else None
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def _temp_link(cfg, folder, names, wait):
+    """The always-open link when the link service runs, otherwise a new link just for this job."""
+    return _Shared(cfg, folder, names, wait) if _link_state(cfg) else _Tunnel(folder, wait)
+
+
+class _Shared:
+    """Files on the link service: put in a folder with a secret name, removed again at close()."""
+
+    def __init__(self, cfg, folder, names, wait):
+        import uuid
+        self.kind, self.dir, t0, told = "temporary link", None, time.time(), False
+        while True:
+            st = _link_state(cfg) or {"why": "the link container stopped"}
+            why = st.get("why") or "not ready"
+            if st.get("ok"):
+                host = st["url"].split("//")[1]
+                try:
+                    ips = _public_ips(host)
+                    code, body = _get_via(host, "/linkcheck", ips[0] if ips else None)
+                    if code == 200 and body == b"ok":
+                        break
+                    why = f"HTTP {code}"
+                except Exception as e:
+                    why = str(e) or type(e).__name__
+            if time.time() - t0 >= wait:
+                raise LinkError(f"the always-open link is not ready: {why} (waited {time.time() - t0:.0f} s)")
+            if not told and time.time() - t0 > 20:
+                told = True
+                print(f"   waiting for the always-open link ({why})", flush=True)
+            time.sleep(5)
+        self.url, self.key = st["url"], uuid.uuid4().hex
+        self.dir = os.path.join(_link_dir(cfg), self.key)
+        os.makedirs(self.dir)
+        for n in names:
+            src, dst = os.path.join(folder, n), os.path.join(self.dir, n)
+            try:
+                os.link(src, dst)                       # same disk: no copy needed
+            except OSError:
+                shutil.copyfile(src, dst)
+
+    def link(self, name):
+        return f"{self.url}/{self.key}/{urllib.parse.quote(name)}"
+
+    @property
+    def served(self):
+        try:
+            self._served = json.load(open(os.path.join(self.dir, ".served.json")))
+        except (OSError, ValueError):
+            pass
+        return getattr(self, "_served", {"bytes": 0, "hits": 0})
+
+    def close(self):
+        self.served                                     # keep the numbers for the error message
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+class _DiskShares:
+    """Link service side: secret name -> its folder on disk."""
+    class Served(dict):
+        def save(self):
+            try:
+                tmp = f"{self.path}.{os.urandom(4).hex()}"
+                json.dump(dict(self), open(tmp, "w")); os.replace(tmp, self.path)
+            except OSError:
+                pass                                    # already closed
+
+    def __init__(self, root):
+        self.root, self.seen = root, {}
+
+    def get(self, key):
+        folder = os.path.join(self.root, key or "")
+        if not re.fullmatch(r"[0-9a-f]{32}", key or "") or not os.path.isdir(folder):
+            self.seen.pop(key, None)
+            return None
+        if key not in self.seen:
+            v = self.Served(bytes=0, hits=0); v.path = os.path.join(folder, ".served.json")
+            self.seen.setdefault(key, v)
+        return folder, self.seen[key]
+
+
+def cmd_link_service(cfg, d):
+    """Keep one public link open and checked, forever. A replacement is only started when the link is really
+    gone, and the old one is dropped only after the new one works."""
+    import signal
+    signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+    say = lambda m: print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {m}", flush=True)
+    root = _link_dir(cfg); os.makedirs(root, exist_ok=True)
+    exe = _Tunnel.exe()
+    _, port = _Tunnel.serve(_DiskShares(root))
+    links, use, why, next_try, pause = [], None, "starting", 0, 60
+
+    def beat():
+        tmp = os.path.join(root, "state.tmp")
+        json.dump({"url": use and use.url, "ok": bool(use), "why": why, "beat": time.time()}, open(tmp, "w"))
+        os.replace(tmp, os.path.join(root, "state.json"))
+
+    try:
+        while True:
+            beat()
+            for t in list(links):
+                if t.proc.poll() is not None:
+                    say(f"{t.url} stopped"); links.remove(t); continue
+                host = t.url.split("//")[1]
+                try:
+                    ips = _public_ips(host)
+                    if ips == []:
+                        t.why = "Cloudflare has not published its name yet"
+                    else:
+                        code, body = _get_via(host, "/linkcheck", ips[0] if ips else None)
+                        t.why = "" if code == 200 and body == b"ok" else f"HTTP {code}"
+                except Exception as e:
+                    t.why = str(e) or type(e).__name__
+                if not t.why:
+                    t.good, t.worked = time.time(), True
+            old = use
+            good = [t for t in links if not t.why]
+            use = old if old in good else (good[0] if good else None)
+            why = "" if use else (links[-1].why if links else why)
+            if use and use is not old:
+                say(f"link is open: {use.url}  (after {time.time() - use.born:.0f} s)")
+            elif old and not use:
+                say(f"link does not answer: {why}")
+            if use:
+                for t in [t for t in links if t is not use]:
+                    t._stop_proc(); links.remove(t)
+            # one that never worked gets 25 min (Cloudflare can be that late), one that did 5 min
+            gone = all(time.time() - t.good > (300 if t.worked else 1500) for t in links)
+            if not use and gone and time.time() >= next_try:
+                beat()
+                t = object.__new__(_Tunnel)
+                ok, err = t._start(exe, port)
+                if ok:
+                    t.born = t.good = time.time(); t.worked, t.why = False, "just started"
+                    links.append(t); pause = 60
+                    for x in links[:-2]:                # never more than two at a time
+                        x._stop_proc(); links.remove(x)
+                    say(f"new link made, waiting until Cloudflare publishes it: {t.url}")
+                else:
+                    t._stop_proc()
+                    why = f"cloudflared: {err}"
+                    say(f"no link ({err}); next try in {pause} s")
+                    next_try, pause = time.time() + pause, min(pause * 2, 900)
+            for n in os.listdir(root):                  # left behind by a job that was killed
+                p = os.path.join(root, n)
+                if len(n) == 32 and os.path.isdir(p) and time.time() - os.path.getmtime(p) > 3 * 3600:
+                    shutil.rmtree(p, ignore_errors=True)
+            beat()
+            time.sleep(30 if use else 10)
+    finally:
+        for t in links:
+            t._stop_proc()
+        try:
+            os.remove(os.path.join(root, "state.json"))
+        except OSError:
+            pass
 
 
 def publish_via_tunnel(cfg, meta):
@@ -1777,7 +1971,7 @@ def cmd_link_test(cfg, d):
     open(os.path.join(folder, "test.txt"), "w").write("volleyball link test")
     tests = [("Cloudinary (main link)", lambda: _Cloudinary(cfg, folder, ["test.jpg"]))] if cfg.get("CLOUDINARY_URL") else \
         [("Cloudinary", None)]
-    tests += [("Cloudflare temporary link", lambda: _Tunnel(folder)), ("backup link (litterbox)", lambda: _Litter(folder, ["test.jpg"]))]
+    tests += [("Cloudflare temporary link", lambda: _temp_link(cfg, folder, ["test.jpg"], 600)), ("backup link (litterbox)", lambda: _Litter(folder, ["test.jpg"]))]
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "color=red:s=320x320", "-frames:v", "1",
                     os.path.join(folder, "test.jpg")])
     want = open(os.path.join(folder, "test.jpg"), "rb").read()
@@ -2964,6 +3158,8 @@ def run_cmd(cfg, d, cmd):
         cmd_set_token(cfg, d, sys.stdin.readline() if sys.argv[2] == "-" else sys.argv[2])
     elif cmd == "check-token":
         cmd_check_token(cfg, d)
+    elif cmd == "link-service":
+        cmd_link_service(cfg, d)
     elif cmd == "link-test":
         cmd_link_test(cfg, d)
     elif cmd == "post-animated":

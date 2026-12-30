@@ -1,5 +1,6 @@
 # Volleyball pipeline as Docker containers.
 #   scheduler  - runs everything on the schedule in docker/crontab
+#   link       - keeps the public link Instagram downloads from open all the time
 #   upload     - phone upload / download page on http://<server-ip>:8088
 #   cli        - one-off commands:  ./dock make ig-status   (see ./dock help)
 #
@@ -35,6 +36,11 @@ services:
   scheduler:
     <<: *volley
     command: scheduler
+    restart: unless-stopped
+
+  link:
+    <<: *volley
+    command: python3 /app/socialnetwork/ig_reels.py link-service
     restart: unless-stopped
 
   upload:

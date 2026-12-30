@@ -101,7 +101,7 @@ cd /Users/samba/Documents/scripts          # wherever the repo is
 cp docker.env.example .env                 # set ARTIFACTS=/Users/samba/Documents/artifacts and CONFIG=<this folder>
 docker compose build
 ./dock make detect                         # one-off commands, same as on the server
-docker compose up -d scheduler upload      # or the full schedule on the Mac
+docker compose up -d scheduler link upload      # or the full schedule on the Mac
 ```
 
 Run the scheduler on only one machine at a time. Otherwise both machines post.

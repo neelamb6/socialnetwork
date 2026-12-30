@@ -154,8 +154,9 @@ python3 ig_reels.py install-schedule     # adds cron lines (crontab -l to check)
 python3 yt_posts.py install-schedule
 ```
 
-Instagram downloads every file from a public link. Without setup that is a free Cloudflare link (new ones can take
-minutes to start working: the job waits), then litterbox. To not depend on those: make a free Cloudinary account, put
+Instagram downloads every file from a public link. Without setup that is a free Cloudflare link, then litterbox.
+New Cloudflare links can take 10+ minutes to start working, so in Docker the `link` container keeps one open all the
+time (`docker compose logs link`). To not depend on those: make a free Cloudinary account, put
 `CLOUDINARY_URL=cloudinary://<api_key>:<api_secret>@<cloud_name>` in `ig_config.env`, check with `./dock make ig-link-test`.
 Files are deleted there after each post.
 

@@ -215,17 +215,17 @@ docker-build: ## build the image (POSE=0 for a small image without play detectio
 
 docker-up: ## start scheduler + upload page (removes the old host cron lines first)
 	@crontab -l 2>/dev/null | grep -q '>>> volleyball >>>' && { echo "Removing old host cron jobs so nothing posts twice"; $(MAKE) --no-print-directory cron-remove; } || true
-	docker compose up -d --build scheduler upload
+	docker compose up -d --build scheduler link upload
 	@docker compose ps
 
 docker-down: ## stop the containers
 	docker compose down
 
 docker-restart: ## restart after editing docker/crontab or config files
-	docker compose up -d --build --force-recreate scheduler upload
+	docker compose up -d --build --force-recreate scheduler link upload
 
 docker-logs: ## follow scheduler + upload output (Ctrl-C to stop)
-	docker compose logs -f --tail 100 scheduler upload
+	docker compose logs -f --tail 100 scheduler link upload
 
 docker-ps: ## are the containers running?
 	docker compose ps
