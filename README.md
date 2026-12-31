@@ -65,6 +65,11 @@ python3 ig_reels.py install-schedule     # 10 Reels a day (macOS launchd)
 Clips are posted untouched (original quality and colors). Covers are 9:16 with the
 title and action inside the center 3:4 area so they look right on the profile grid.
 
+### Freeze at the best play (`brain.py`)
+`REEL_FREEZE=1` in `ig_config.env`: the Reel pauses about 4 s just before its best smash, block, dive or dig while a
+small card near the player flashes symbols, graphs, formulas or a game plan, then the play happens. Rallies
+without a real play stay untouched. `make ig-freeze-preview` builds the next one without posting.
+
 ## Best plays as Stories (`best_plays.py` + `ig_reels.py post-play`)
 ```
 python3 -m pip install --user ultralytics   # once: free body-pose model

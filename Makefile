@@ -31,7 +31,7 @@ export OUTPUTS_ROOT:= $(OUTPUTS)
 .DEFAULT_GOAL := help
 .PHONY: help setup setup-pose check status queue logs \
         detect detect-force detect-one detect-list \
-        ig-status ig-preview ig-reel ig-stories ig-stories-again \
+        ig-status ig-preview ig-freeze-preview ig-reel ig-stories ig-stories-again \
         ig-carousel-preview ig-carousel ig-animated anim anim-status ig-token ig-token-check ig-link-test ig-resume \
         plays plays-list plays-force plays-group plays-regroup plays-queue ig-play-preview ig-play \
         yt-auth yt-auth-ssh yt-auth-link yt-auth-code yt-token-check yt-status yt-short-preview yt-short yt-video \
@@ -110,6 +110,9 @@ ig-status: ## queue, posts today, token check
 
 ig-preview: ## build N Reels (cover+caption) without posting (N=2)
 	$(IG) preview $(N)
+
+ig-freeze-preview: ## build the next Reel with the freeze + brain card, no posting (N=1)
+	REEL_FREEZE=1 $(IG) preview $(if $(filter command line,$(origin N)),$(N),1)
 
 ig-reel: ## post the next rally as a Reel, then move it to posted
 	$(IG) post-next

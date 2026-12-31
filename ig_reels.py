@@ -100,6 +100,9 @@ DEFAULTS = {
     "MIN_REEL_SECONDS": "15",  # rallies shorter than this are moved to posted, never a Reel or Short
     "REEL_NEED_PLAY": "0",     # 0 = every rally is a Reel; 1 = only rallies with a real smash/block/dive/dig
                                # (Reel Stories always need a real play)
+    "REEL_FREEZE": "0",        # 1 = the Reel pauses just before its best play while a "brain" card shows math, physics
+                               # or a game plan, then the play happens (brain.py). Rallies without a real play stay as they are
+    "REEL_FREEZE_SECONDS": "4",
     "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
     "PLAY_REPLAY": "1",         # best-play Stories end with a slow-motion replay
     "VIDEO_MODE": "original",
@@ -742,10 +745,11 @@ def build(cfg, d, clip, force=False):
     wd = os.path.join(d["work"], name)
     meta_path = os.path.join(wd, "meta.json")
     keep = {}
-    if os.path.exists(meta_path) and not force:
+    if os.path.exists(meta_path):
         old = json.load(open(meta_path))
-        if old.get("cover_v") == COVER_V or old.get("mode") != "original":
-            return old
+        if not force and (old.get("cover_v") == COVER_V or old.get("mode") != "original") and \
+                not (old.get("freeze") and cfg["REEL_FREEZE"] != "1"):          # switched off: untouched video again
+            return add_brain(cfg, d, clip, old, meta_path)
         keep = {k: old[k] for k in ("story_ids", "story_id") if old.get(k)}   # Stories already up
     os.makedirs(wd, exist_ok=True)
 
@@ -788,7 +792,7 @@ def build(cfg, d, clip, force=False):
         meta["night"] = night; json.dump(meta, open(meta_path, "w"), indent=2)
         if keep:
             meta.update(keep); json.dump(meta, open(meta_path, "w"), indent=2)
-        return meta
+        return add_brain(cfg, d, clip, meta, meta_path)
 
     # ---- animated intro: slow zoom on artwork + title/subtitle fade-in
     T = float(cfg["INTRO_SECONDS"]); fps = 30; frames_n = int(T * fps)
@@ -848,6 +852,32 @@ def build(cfg, d, clip, force=False):
             "caption": caption, "cover_ms": cover_ms, "reel": reel, "cover": cover,
             "duration": round(dur + T - xf, 1), "size_mb": round(size_mb, 1)}
     json.dump(meta, open(meta_path, "w"), indent=2)
+    return meta
+
+
+def add_brain(cfg, d, clip, meta, meta_path):
+    """REEL_FREEZE=1: pause the Reel at its best play with a brain card. Any problem = the Reel stays as it was."""
+    if cfg["REEL_FREEZE"] != "1" or "freeze" in meta or not meta.get("plays") or meta.get("mode") != "original":
+        return meta
+    import brain
+    tmp = meta["reel"] + ".freeze.mp4"
+    try:
+        theme = pick_fresh(d, "freeze_theme", list(brain.THEMES))
+        r = brain.add_freeze(cfg, meta["reel"], tmp, meta["plays"][0], theme, float(cfg["REEL_FREEZE_SECONDS"]))
+        if r:
+            os.replace(tmp, meta["reel"])          # a new file: the rally clip itself is never written to
+            meta["duration"] = round(meta["duration"] + r["seconds"], 1)
+            meta["size_mb"] = round(os.path.getsize(meta["reel"]) / 1e6, 1)
+            log(d, f"   freeze: {r['theme']} card at {r['t']:.1f}s, just before the {meta['plays'][0]['kind']}")
+        else:
+            log(d, "   freeze: player not clearly found at the play, Reel stays without it")
+        meta["freeze"] = r
+        json.dump(meta, open(meta_path, "w"), indent=2)
+    except Exception as e:
+        log_error(d, "Freeze effect", e, clip=os.path.basename(clip))
+        log(d, f"   freeze effect failed ({e}); the Reel is posted without it")
+        if os.path.exists(tmp):
+            os.remove(tmp)
     return meta
 
 
