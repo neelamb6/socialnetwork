@@ -100,8 +100,9 @@ DEFAULTS = {
     "MIN_REEL_SECONDS": "15",  # rallies shorter than this are moved to posted, never a Reel or Short
     "REEL_NEED_PLAY": "0",     # 0 = every rally is a Reel; 1 = only rallies with a real smash/block/dive/dig
                                # (Reel Stories always need a real play)
-    "REEL_FREEZE": "0",        # 1 = the Reel pauses just before its best play while a "brain" card shows math, physics
-                               # or a game plan, then the play happens (brain.py). Rallies without a real play stay as they are
+    "REEL_FREEZE": "1",        # the day's best plays: the Reel pauses just before the play while a "brain" card shows math,
+                               # science or a game plan, then the play happens (brain.py). 0 = never
+    "REEL_FREEZE_PER_DAY": "2",   # only this many Reels a day, the ones with the best smash, block or dive
     "REEL_FREEZE_SECONDS": "4",
     "STORY_LEAD_MINUTES": "5",  # wait this long between Story and Reel
     "PLAY_REPLAY": "1",         # best-play Stories end with a slow-motion replay
@@ -748,7 +749,7 @@ def build(cfg, d, clip, force=False):
     if os.path.exists(meta_path):
         old = json.load(open(meta_path))
         if not force and (old.get("cover_v") == COVER_V or old.get("mode") != "original") and \
-                not (old.get("freeze") and cfg["REEL_FREEZE"] != "1"):          # switched off: untouched video again
+                not (old.get("freeze") and not freeze_picked(cfg, d, clip)):          # not picked (any more): untouched video
             return add_brain(cfg, d, clip, old, meta_path)
         keep = {k: old[k] for k in ("story_ids", "story_id") if old.get(k)}   # Stories already up
     os.makedirs(wd, exist_ok=True)
@@ -855,15 +856,80 @@ def build(cfg, d, clip, force=False):
     return meta
 
 
+def _freeze_file(d):
+    return os.path.join(d["work"], "freeze_plan.json")
+
+
+def freeze_picked(cfg, d, clip):
+    """Is this rally one of the day's best plays that get the freeze?"""
+    return cfg["REEL_FREEZE"] == "1" and os.path.basename(clip) in locks.read_json(_freeze_file(d)).get("picks", {})
+
+
+def _built(d, clip):
+    """What is already prepared for this rally ({} = nothing)."""
+    return locks.read_json(os.path.join(d["work"], os.path.splitext(os.path.basename(clip))[0], "meta.json"))
+
+
+def plan_freeze(cfg, d):
+    """Compare all rallies that are up today and pick the best REEL_FREEZE_PER_DAY plays (smash, block or dive).
+    Runs early in the morning, before the first Reel is prepared; running it again only fills what is missing."""
+    if cfg["REEL_FREEZE"] != "1":
+        return {}
+    today, want = dt.date.today().isoformat(), int(cfg["REEL_FREEZE_PER_DAY"])
+    q = queue(cfg, d); names = {os.path.basename(c): c for c in q}
+    old = locks.read_json(_freeze_file(d)).get("picks", {})
+    picks = {n: v for n, v in old.items() if n in names and _built(d, names[n]).get("freeze", 1)}   # posted or not possible: out
+    done = 0
+    for f in os.listdir(d["posted"]):
+        if f.endswith(".json"):
+            r = locks.read_json(os.path.join(d["posted"], f))
+            done += bool(r.get("freeze")) and r.get("posted_at", "")[:10] == today
+    slots = max(0, int(cfg["POSTS_PER_DAY"]) - posted_today(d, "schedule"))
+    if want - done - len(picks) > 0 and slots:
+        found = []
+        for c in [c for c in q[:60] if not too_short(cfg, c)][:slots]:
+            n = os.path.basename(c)
+            if n in picks or _built(d, c).get("freeze", 1) is None:
+                continue
+            best = (clip_plays(cfg, d, c) or [None])[0]             # the freeze is always at the rally's own best play
+            if best and best["kind"] in ("smash", "block", "dive"):
+                found.append((best["score"], n, best))
+        for score, n, p in sorted(found, key=lambda x: -x[0])[:want - done - len(picks)]:
+            picks[n] = {"day": today, "kind": p["kind"], "score": score, "t": p["t"]}
+            log(d, f"Freeze Reel today: {n} ({p['kind']} at {p['t']:.1f}s, score {score:.2f})")
+        if not found:
+            log(d, "Freeze Reels: no real smash, block or dive in today's rallies; none today")
+    json.dump({"picks": picks}, open(_freeze_file(d), "w"), indent=1)
+    return picks
+
+
+def cmd_preview_freeze(cfg, d):
+    """Pick today's freeze Reels and build them, nothing is posted."""
+    if cfg["REEL_FREEZE"] != "1":
+        print("REEL_FREEZE=0 in ig_config.env: the freeze is switched off."); return
+    print("Comparing the plays of today's rallies (can take a while the first time) ...", flush=True)
+    picks = plan_freeze(cfg, d)
+    if not picks:
+        print("No freeze Reel left for today."); return
+    for c in queue(cfg, d):
+        n = os.path.basename(c)
+        if n in picks:
+            with locks.hold("ig", "Building a freeze Reel", LOCK_WAIT, lambda m: log(d, m)):
+                m = build(cfg, d, c)
+            print(f"   {n}: {picks[n]['kind']}, " + (f"{m['freeze']['theme']} card" if m.get("freeze") else "no freeze possible")
+                  + f"\n   {m['reel']}")
+
+
 def add_brain(cfg, d, clip, meta, meta_path):
-    """REEL_FREEZE=1: pause the Reel at its best play with a brain card. Any problem = the Reel stays as it was."""
-    if cfg["REEL_FREEZE"] != "1" or "freeze" in meta or not meta.get("plays") or meta.get("mode") != "original":
+    """The day's best plays: pause the Reel there with a brain card. Any problem = the Reel stays as it was."""
+    if "freeze" in meta or not meta.get("plays") or meta.get("mode") != "original" or not freeze_picked(cfg, d, clip):
         return meta
     import brain
     tmp = meta["reel"] + ".freeze.mp4"
     try:
-        theme = pick_fresh(d, "freeze_theme", list(brain.THEMES))
-        r = brain.add_freeze(cfg, meta["reel"], tmp, meta["plays"][0], theme, float(cfg["REEL_FREEZE_SECONDS"]))
+        theme, kind = pick_fresh(d, "freeze_theme", list(brain.THEMES)), meta["plays"][0]["kind"]
+        r = brain.add_freeze(cfg, meta["reel"], tmp, meta["plays"][0], theme, float(cfg["REEL_FREEZE_SECONDS"]),
+                             answer=pick_fresh(d, "freeze_" + kind, brain.PUNCH[kind]))
         if r:
             os.replace(tmp, meta["reel"])          # a new file: the rally clip itself is never written to
             meta["duration"] = round(meta["duration"] + r["seconds"], 1)
@@ -2066,7 +2132,7 @@ def cmd_post_next(cfg, d):
         shutil.move(clip, os.path.join(d["posted"], os.path.basename(clip)))
         shutil.copy(meta["cover"], os.path.join(d["posted"], base + "_cover.jpg"))
         rec = {k: meta[k] for k in ("clip", "title", "caption", "ai_art", "duration")}
-        rec["story_id"] = meta.get("story_id")
+        rec["story_id"], rec["freeze"] = meta.get("story_id"), meta.get("freeze")
         rec.update(media_id=mid, permalink=link, posted_at=dt.datetime.now().isoformat(timespec="seconds"),
                    source="schedule" if SCHEDULED else "manual")
         json.dump(rec, open(os.path.join(d["posted"], base + ".json"), "w"), indent=2)
@@ -3188,6 +3254,10 @@ def run_cmd(cfg, d, cmd):
         cmd_set_token(cfg, d, sys.stdin.readline() if sys.argv[2] == "-" else sys.argv[2])
     elif cmd == "check-token":
         cmd_check_token(cfg, d)
+    elif cmd == "plan-freeze":
+        plan_freeze(cfg, d)
+    elif cmd == "preview-freeze":
+        cmd_preview_freeze(cfg, d)
     elif cmd == "link-service":
         cmd_link_service(cfg, d)
     elif cmd == "link-test":

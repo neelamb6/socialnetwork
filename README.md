@@ -66,9 +66,10 @@ Clips are posted untouched (original quality and colors). Covers are 9:16 with t
 title and action inside the center 3:4 area so they look right on the profile grid.
 
 ### Freeze at the best play (`brain.py`)
-`REEL_FREEZE=1` in `ig_config.env`: the Reel pauses about 4 s just before its best smash, block, dive or dig while a
-small card near the player flashes symbols, graphs, formulas or a game plan, then the play happens. Rallies
-without a real play stay untouched. `make ig-freeze-preview` builds the next one without posting.
+The two Reels a day with the best smash, block or dive (`REEL_FREEZE_PER_DAY=2`) pause about 4 s just before the play
+while a small card near the player flashes symbols, graphs, formulas or a game plan (random mix), then the play
+happens. All other Reels stay untouched. `plan-freeze` compares the day's rallies at 4:20 and 15:05.
+`make ig-freeze-preview` picks and builds them without posting. Off: `REEL_FREEZE=0`.
 
 ## Best plays as Stories (`best_plays.py` + `ig_reels.py post-play`)
 ```

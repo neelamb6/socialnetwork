@@ -111,8 +111,8 @@ ig-status: ## queue, posts today, token check
 ig-preview: ## build N Reels (cover+caption) without posting (N=2)
 	$(IG) preview $(N)
 
-ig-freeze-preview: ## build the next Reel with the freeze + brain card, no posting (N=1)
-	REEL_FREEZE=1 $(IG) preview $(if $(filter command line,$(origin N)),$(N),1)
+ig-freeze-preview: ## pick and build today's freeze Reels (the 2 best plays), no posting
+	$(IG) preview-freeze
 
 ig-reel: ## post the next rally as a Reel, then move it to posted
 	$(IG) post-next

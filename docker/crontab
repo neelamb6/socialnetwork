@@ -11,6 +11,9 @@ L=/app/artifacts/volleyball/outputs/logs
 */30 * * * * python3 $SN/locks.py run detect --what "Game day" -- python3 $SN/daily.py process >> $L/daily_cron.log 2>&1
 # Game-day Stories that are ready but not up yet (a post failed, or a restart): all at once
 10,40 * * * * python3 $SN/daily.py post-story >> $L/daily_cron.log 2>&1
+# Freeze Reels: compare the day's rallies, pick the 2 best plays (15:05 only fills up if some are missing)
+20 4 * * * python3 $SN/ig_reels.py plan-freeze >> $L/ig_reels.log 2>&1
+5 15 * * * python3 $SN/ig_reels.py plan-freeze >> $L/ig_reels.log 2>&1
 # Reel Stories: ~2 h before each Reel (5 min early so they never collide), that Reel's best play
 25 5,10,15,16,17,18,19 * * * python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
 55 6,8,12 * * * python3 $SN/ig_reels.py post-status --scheduled >> $L/ig_reels.log 2>&1
