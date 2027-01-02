@@ -69,7 +69,8 @@ title and action inside the center 3:4 area so they look right on the profile gr
 The two Reels a day with the best smash, block or dive (`REEL_FREEZE_PER_DAY=2`) pause about 4 s just before the play
 while a small card near the player flashes symbols, graphs, formulas or a game plan (random mix), then the play
 happens. All other Reels stay untouched. `plan-freeze` compares the day's rallies at 4:20 and 15:05.
-`make ig-freeze-preview` picks and builds them without posting. Off: `REEL_FREEZE=0`.
+`make ig-freeze-preview` picks and builds them without posting, `make ig-freeze-post` posts the
+best one now (both are also buttons on the phone page, Controls tab). Off: `REEL_FREEZE=0`.
 
 ## Best plays as Stories (`best_plays.py` + `ig_reels.py post-play`)
 ```

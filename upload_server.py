@@ -100,6 +100,7 @@ ACTIONS = {
     "day-status":       ("Check", "Game day status", "each input video: rallies / plays / YouTube done, today's Stories", _sh("daily.py", "status"), None, False),
     "check":            ("Check", "Tools and config", "ffmpeg, cloudflared, detector, config files, folders", ["make", "-s", "-C", HERE, "check", f"OUTPUTS={OUT}", f"INPUTS={INPUTS}"], None, False),
     "preview-reel":     ("Preview (posts nothing)", "Next Reel", "builds the next Reel + cover + caption", _sh("ig_reels.py", "preview", "1"), None, False),
+    "preview-freeze":   ("Preview (posts nothing)", "Today's freeze Reels", "picks the 2 best plays and builds them with the math / science card (first time 10+ min)", _sh("ig_reels.py", "preview-freeze"), None, False),
     "preview-story":    ("Preview (posts nothing)", "Game-day Stories", "lists today's Stories (9 at most) and builds the first one", _sh("daily.py", "preview-story"), None, False),
     "preview-status":   ("Preview (posts nothing)", "Next Reel Story", "Story of the next Reel that has no Story yet", _sh("ig_reels.py", "preview-status"), None, False),
     "preview-carousel": ("Preview (posts nothing)", "Photo carousel", "picks the dive/smash photos (delete ones you don't like)", _sh("ig_reels.py", "preview-carousel"), None, False),
@@ -109,6 +110,7 @@ ACTIONS = {
     "detect":           ("Process", "Cut rallies only", "new videos in inputs -> rally clips in inprogress", ["/bin/bash", os.path.join(HERE, "run_volley_highlights.sh")], "detect", False),
     "plays":            ("Process", "Cut best plays only", "smash / block / dive clips from new inputs", _sh("best_plays.py"), "detect", False),
     "post-reel":        ("Post now", "Post a Reel", "next rally in the queue (counts toward 10/day)", _sh("ig_reels.py", "post-next"), None, True),
+    "post-freeze":      ("Post now", "Post a freeze Reel", "the best play waiting, with the math / science card, ahead of the queue (2 a day at most)", _sh("ig_reels.py", "post-freeze"), None, True),
     "post-status":      ("Post now", "Post a Reel Story", "best play of the next Reel that has no Story yet", _sh("ig_reels.py", "post-status"), None, True),
     "post-story":       ("Post now", "Post all game-day Stories", "every Story still waiting, one right after the other (9 at most per game day)", _sh("daily.py", "post-story", "--now"), None, True),
     "post-animated":    ("Post now", "Post an animated Reel", "next AI video from animated/inprogress", _sh("ig_reels.py", "post-animated"), None, True),
@@ -229,6 +231,7 @@ JOB_NAMES = [   # (text in the cron command, label, what it does)
     ("daily.py post-story", "Game-day Stories", "posts any that are ready but not up yet, all at once (9 at most per game day)"),
     ("ig_reels.py post-status", "Reel Story", "2 h before each Reel: that Reel's best play (no play = no Story)"),
     ("check-token", "Instagram token check", "renews the token if it can, warns 10 days before it expires"),
+    ("ig_reels.py plan-freeze", "Pick freeze Reels", "the 2 best plays of the day get the math / science card before they post"),
     ("ig_reels.py post-next", "Instagram Reel", "next rally in the queue"),
     ("animate.py make", "Make animated video", "free AI model animates a best play (1 a day; later runs retry if the free time ran out)"),
     ("post-animated", "Animated Reel", "next AI video from animated/inprogress"),
@@ -328,6 +331,14 @@ def progress():
         n, nm = ig.posted_today(d, "schedule"), ig.posted_today(d, "manual")
         q = len([f for f in os.listdir(d["inprogress"]) if cfg["CLIP_PATTERN"] in f and f.lower().endswith(VIDEO_EXT)])
         out.append({"name": "Reels today", "value": f"{n} / {cfg['POSTS_PER_DAY']}", "note": f"scheduled; {nm} more by hand (not counted). {q} rally clips waiting"})
+        if cfg["REEL_FREEZE"] == "1":
+            w = ig.locks.read_json(ig._freeze_file(d)).get("picks", {})
+            w = [v["kind"] for n, v in w.items() if os.path.exists(os.path.join(d["inprogress"], n))]
+            out.append({"name": "Freeze Reels today", "value": f"{ig.freeze_done(d)} / {cfg['REEL_FREEZE_PER_DAY']}",
+                        "note": f"picked and waiting: {', '.join(w)}" if w else
+                        "all posted" if ig.freeze_done(d) >= int(cfg["REEL_FREEZE_PER_DAY"]) else "none picked yet (Controls > Today's freeze Reels)"})
+        else:
+            out.append({"name": "Freeze Reels today", "value": "off", "note": "REEL_FREEZE=0 in ig_config.env"})
         out.append({"name": "Reel Stories today", "value": str(ig.reel_stories_today(d)),
                     "note": "one per Reel with a smash, block, dive or dig"})
         try:
