@@ -385,6 +385,9 @@ def find_spot(cfg, video, play, w, h):
     head = (float(sum(f[0] for f in face) / len(face)), float(sum(f[1] for f in face) / len(face))) if face else \
         ((b[0] + b[2]) / 2, b[1] + 0.08 * (b[3] - b[1]))
     balls = best_plays.ball_model()(im, verbose=False, imgsz=1280, classes=[32], conf=0.12)[0].boxes.xyxy.cpu().numpy()
+    # far-away balls are easily missed in one picture: also where the tracking puts the ball
+    balls = [tuple(q) for q in balls] + [(bx * W - 8, by * H - 8, bx * W + 8, by * H + 8) for bt, bx, by in trk.get("ball") or []
+                                         if abs(st + bt - t) < 0.16]
     cw, ch = 0.30 * W, 0.30 * W * 0.66
     m = 0.02 * W; pick = None
     for x in range(int(m), int(W - cw - m) + 1, 16):
@@ -396,6 +399,9 @@ def find_spot(cfg, video, play, w, h):
             cost += 3 * sum(_overlap(c, grow(q, 14)) > 0 for q in balls)
             gap = math.hypot(max(x - head[0], 0, head[0] - x - cw), max(y - head[1], 0, head[1] - y - ch))
             cost += 4 * max(0, 0.075 - gap / W)                       # room for the thought bubbles
+            # nobody else of his size or bigger right at the card: it must read as the thought of this player
+            cost += 0.35 * sum(math.hypot(max(x - (o[0] + o[2]) / 2, 0, (o[0] + o[2]) / 2 - x - cw), max(y - o[1], 0, o[1] - y - ch)) < 1.1 * gap
+                               for o in others if o[3] - o[1] > 0.9 * (b[3] - b[1]))
             cost += 0.5 * max(0, (y + ch / 2 - head[1]) / H)          # rather above than below
             if pick is None or cost < pick[0]:
                 pick = (cost, c)
@@ -480,7 +486,22 @@ def add_freeze(cfg, src, out, play, theme=None, seconds=4.0, seed=None, answer=N
     return {"t": round(t, 2), "seconds": round(seconds, 2), "theme": theme}
 
 
+def check():
+    """Draw every card once, so a missing package or font shows up now."""
+    rng = random.Random(1)
+    for th in THEMES:
+        for kind in PUNCH:
+            for _ in range(6):
+                for _, f, data in script(th, kind, 4.0, rng):
+                    f(576, 380, 0.8, data)
+    for s in sum(FORMULAS.values(), []) + SYMBOLS:
+        tex(s, 40, CHALK)
+    print("freeze cards  ok")
+
+
 def main():
+    if sys.argv[1:] == ["--check"]:
+        return check()
     import best_plays, ig_reels as ig
     if len(sys.argv) < 3:
         sys.exit(__doc__)

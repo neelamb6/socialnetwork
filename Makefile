@@ -57,6 +57,7 @@ check: ## check tools, folders and config files
 	@$(PY) -c "import numpy" 2>/dev/null && echo "numpy         ok" || echo "numpy         MISSING"
 	@$(PY) -c "import PIL"   2>/dev/null && echo "pillow        ok" || echo "pillow        MISSING"
 	@$(PY) -c "import ultralytics" 2>/dev/null && echo "ultralytics   ok" || echo "ultralytics   missing (only for carousels)"
+	@$(PY) $(REPO)/brain.py --check 2>/dev/null || echo "freeze cards  MISSING (python3 -m pip install matplotlib)"
 	@for f in ig_config.env yt_config.env client_secret.json yt_token.json; do printf "%-20s" $$f; [ -f $(CONF)/$$f ] && echo found || echo missing; done
 	@for d in $(INPUTS) $(OUTPUTS)/inprogress $(OUTPUTS)/posted; do printf "%-6s %s\n" "$$( [ -d $$d ] && echo ok || echo MISSING)" $$d; done
 

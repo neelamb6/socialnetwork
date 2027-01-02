@@ -33,6 +33,8 @@ RUN if [ "$POSE" = "1" ]; then \
       && python -c "from ultralytics import YOLO; YOLO('yolo11s.pt'); YOLO('yolo11s-pose.pt')" \
       && chmod -R a+r /app/models && rm -rf /tmp/ultralytics; \
     fi
+# formulas on the freeze Reels (own layer: the big detector above is not installed again)
+RUN pip install matplotlib
 
 WORKDIR /app/socialnetwork
 COPY . /app/socialnetwork
@@ -40,6 +42,8 @@ COPY . /app/socialnetwork
 RUN if [ "$POSE" = "1" ]; then python3 -c "import people, urllib.request as u, os; \
       u.urlretrieve(people.URL, os.path.join('/app/models', people.WEIGHTS))" \
       && chmod a+r /app/models/* && python3 people.py; fi
+# draw every freeze card once: a missing package stops the build here, not a post later
+RUN python3 brain.py --check && rm -rf /tmp/mpl
 RUN chmod +x run_volley_highlights.sh docker/entrypoint.sh dock \
  && python3 -c "import ig_reels; ig_reels.ensure_titles()" \
  && mkdir -p /app/artifacts/volleyball /config && chmod 777 /app/artifacts /app/artifacts/volleyball /config
